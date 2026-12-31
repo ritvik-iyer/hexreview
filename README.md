@@ -43,29 +43,28 @@ A local-first, fair-play **post-game match review** toolkit for 4-player base Ca
 ```bash
 make install
 ```
+*(To wipe `.venv`, `node_modules`, build output, and the local SQLite database for a clean rebuild, run `make fresh-install`.)*
 
-### 2. Run the backend (port 8000)
+### 2. Start everything in one terminal
 ```bash
-make dev-backend
+make start
 ```
-On first startup, the backend automatically seeds the bundled 4-player sample match (`fixtures/sample_4p_match.json`) so you can explore every review feature immediately.
+This launches both the FastAPI backend (`http://127.0.0.1:8000`) and the React review UI (`http://localhost:5173`). Press `Ctrl+C` (or run `make stop` from another terminal) to shut both down cleanly.
 
-### 3. Run the review web app (port 5173)
-In a second terminal:
-```bash
-make dev-web
-```
-Open `http://localhost:5173` in your browser.
+On first startup, the backend initializes a local SQLite database (`data/catan_review.db`) and automatically seeds two sample 4-player matches across two accounts (`Alex` and `Alex_Alt`) so you can explore the collapsible **Match Library** sidebar, account filtering, and stats immediately.
 
-### 4. Build & load the Chrome extension (optional, for capturing live matches)
+*(You can still run them separately with `make dev-backend` and `make dev-web` if preferred.)*
+
+### 3. Build & load the Chrome extension (optional, for capturing live matches)
 ```bash
 make build-extension
 ```
 1. Open `chrome://extensions` in Chrome.
 2. Enable **Developer mode**.
 3. Click **Load unpacked** and select `extension/dist/`.
-4. Play a normal 4-player base game on Colonist.io — the extension records silently with a subtle `REC` toolbar badge and zero page overlay.
-5. After the match ends, click the extension icon and choose **Review Locally** or **Export JSON**.
+4. Set your **Active Colonist Account** inside the extension popup if you play across multiple accounts (or re-tag any match later from the review UI).
+5. Play a normal 4-player base game on Colonist.io — the extension records silently with a subtle `REC` toolbar badge and zero page overlay.
+6. After the match ends, click the extension icon and choose **Review Locally** or **Export JSON**.
 
 ---
 

@@ -5,6 +5,8 @@ interface StoredMatchRecord {
     created_at: string;
     eventCount: number;
     status: string;
+    account?: string;
+    youPlayerName?: string;
   };
   ws_frames?: unknown[];
   dom_logs?: unknown[];
@@ -13,6 +15,7 @@ interface StoredMatchRecord {
 const listEl = document.getElementById("matches-list") as HTMLDivElement;
 const statusEl = document.getElementById("status-msg") as HTMLParagraphElement;
 const clearBtn = document.getElementById("clear-all-btn") as HTMLButtonElement;
+const accountInput = document.getElementById("active-account-input") as HTMLInputElement;
 
 function setStatus(msg: string): void {
   statusEl.textContent = msg;
@@ -27,6 +30,20 @@ function downloadJson(filename: string, data: unknown): void {
   a.click();
   URL.revokeObjectURL(url);
 }
+
+chrome.storage.local.get(["activeAccount"], (res) => {
+  if (typeof res.activeAccount === "string") {
+    accountInput.value = res.activeAccount;
+  }
+});
+
+accountInput.addEventListener("change", () => {
+  const cleaned = accountInput.value.trim();
+  accountInput.value = cleaned;
+  chrome.storage.local.set({ activeAccount: cleaned }, () => {
+    setStatus(cleaned ? `Tagging future matches as @${cleaned}.` : "Account tag cleared.");
+  });
+});
 
 function renderMatches(): void {
   chrome.storage.local.get(null, (all) => {
@@ -61,7 +78,8 @@ function renderMatches(): void {
       info.className = "match-meta";
       const count = meta?.eventCount ?? ((value.ws_frames?.length ?? 0) + (value.dom_logs?.length ?? 0));
       const dateStr = meta?.created_at ? new Date(meta.created_at).toLocaleString() : "";
-      info.textContent = `${count} events · ${meta?.status ?? "saved"} · ${dateStr}`;
+      const acctTag = meta?.account || meta?.youPlayerName;
+      info.textContent = `${acctTag ? `@${acctTag} · ` : ""}${count} events · ${meta?.status ?? "saved"} · ${dateStr}`;
 
       const actions = document.createElement("div");
       actions.className = "match-actions";
@@ -71,14 +89,24 @@ function renderMatches(): void {
       reviewBtn.className = "primary";
       reviewBtn.textContent = "Review Locally";
       reviewBtn.addEventListener("click", () => {
-        setStatus("Sending match to local review app...");
-        chrome.runtime.sendMessage({ type: "UPLOAD_AND_REVIEW", key }, (resp) => {
-          if (resp?.ok) {
-            setStatus("Opened in CatanReview!");
-          } else {
-            setStatus(resp?.error ?? "Upload failed.");
-          }
-        });
+        const activeAcct = accountInput.value.trim();
+        const doUpload = () => {
+          setStatus("Sending match to local review app...");
+          chrome.runtime.sendMessage({ type: "UPLOAD_AND_REVIEW", key }, (resp) => {
+            if (resp?.ok) {
+              setStatus("Opened in CatanReview!");
+            } else {
+              setStatus(resp?.error ?? "Upload failed.");
+            }
+          });
+        };
+        if (activeAcct && value.metadata && value.metadata.account !== activeAcct) {
+          value.metadata.account = activeAcct;
+          value.metadata.youPlayerName = activeAcct;
+          chrome.storage.local.set({ [key]: value }, doUpload);
+        } else {
+          doUpload();
+        }
       });
 
       const exportBtn = document.createElement("button");
@@ -86,7 +114,18 @@ function renderMatches(): void {
       exportBtn.className = "secondary";
       exportBtn.textContent = "Export JSON";
       exportBtn.addEventListener("click", () => {
-        downloadJson(`colonist-match-${meta?.gameId ?? "export"}.json`, value);
+        const activeAcct = accountInput.value.trim();
+        const payload = activeAcct
+          ? {
+              ...value,
+              metadata: {
+                ...value.metadata,
+                account: value.metadata?.account || activeAcct,
+                youPlayerName: value.metadata?.youPlayerName || activeAcct,
+              },
+            }
+          : value;
+        downloadJson(`colonist-match-${meta?.gameId ?? "export"}.json`, payload);
         setStatus("Exported JSON file.");
       });
 

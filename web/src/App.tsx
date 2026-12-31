@@ -1,18 +1,32 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { getHealth, getReview, listMatches } from "./api";
+import { deleteMatch, getHealth, getReview, listAccounts, listMatches, updateMatchMeta } from "./api";
 import { CoachChat } from "./components/CoachChat";
 import { HexBoard } from "./components/HexBoard";
 import { LuckStatsPanel } from "./components/LuckStatsPanel";
 import { MatchImportModal } from "./components/MatchImportModal";
+import { MatchSidebar } from "./components/MatchSidebar";
 import { SocialPanel } from "./components/SocialPanel";
 import { TurnInspector } from "./components/TurnInspector";
 import { WinProbChart } from "./components/WinProbChart";
-import type { HighlightTarget, MatchListItem, ReviewReport } from "./types";
+import type { AccountSummary, HighlightTarget, MatchListItem, ReviewReport } from "./types";
 
 type TabId = "turn" | "social" | "coach" | "luck";
+const SIDEBAR_STORAGE_KEY = "catanreview.sidebarCollapsed";
 
 export default function App() {
   const [matches, setMatches] = useState<MatchListItem[]>([]);
+  const [accounts, setAccounts] = useState<AccountSummary[]>([]);
+  const [selectedAccount, setSelectedAccount] = useState<string>("");
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+
   const [report, setReport] = useState<ReviewReport | null>(null);
   const [coachMode, setCoachMode] = useState<"llm" | "local_engine">("local_engine");
   const [currentIndex, setCurrentIndex] = useState(0);
@@ -21,6 +35,9 @@ export default function App() {
   const [showImport, setShowImport] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const [editingAccount, setEditingAccount] = useState(false);
+  const [accountDraft, setAccountDraft] = useState("");
 
   const [overlayTargets, setOverlayTargets] = useState<HighlightTarget[]>([]);
   const [overlayLabel, setOverlayLabel] = useState<string | undefined>(undefined);
@@ -32,37 +49,73 @@ export default function App() {
     setSelectedAltId(null);
   }, []);
 
-  const loadMatch = useCallback(async (matchId: string) => {
-    setLoading(true);
-    setError(null);
-    setIsPlaying(false);
-    clearOverlay();
-    try {
-      const rep = await getReview(matchId);
-      setReport(rep);
-      setCurrentIndex(0);
-      const url = new URL(window.location.href);
-      url.searchParams.set("match", matchId);
-      window.history.replaceState({}, "", url.toString());
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load match review.");
-    } finally {
-      setLoading(false);
-    }
-  }, [clearOverlay]);
+  const toggleSidebar = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(SIDEBAR_STORAGE_KEY, String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
+  const refreshLibrary = useCallback(
+    async (acct: string = selectedAccount, q: string = searchQuery) => {
+      const [acctList, matchList] = await Promise.all([
+        listAccounts(),
+        listMatches(acct || undefined, q || undefined),
+      ]);
+      setAccounts(acctList);
+      setMatches(matchList);
+      return matchList;
+    },
+    [selectedAccount, searchQuery]
+  );
+
+  const loadMatch = useCallback(
+    async (matchId: string) => {
+      setLoading(true);
+      setError(null);
+      setIsPlaying(false);
+      setEditingAccount(false);
+      clearOverlay();
+      try {
+        const rep = await getReview(matchId);
+        setReport(rep);
+        setAccountDraft(rep.match_meta.pov_account);
+        setCurrentIndex(0);
+        const url = new URL(window.location.href);
+        url.searchParams.set("match", matchId);
+        window.history.replaceState({}, "", url.toString());
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to load match review.");
+      } finally {
+        setLoading(false);
+      }
+    },
+    [clearOverlay]
+  );
 
   useEffect(() => {
     let active = true;
     (async () => {
       try {
-        const [health, list] = await Promise.all([getHealth(), listMatches()]);
+        const [health, acctList, list] = await Promise.all([
+          getHealth(),
+          listAccounts(),
+          listMatches(),
+        ]);
         if (!active) return;
         setCoachMode(health.coach_mode === "llm" ? "llm" : "local_engine");
+        setAccounts(acctList);
         setMatches(list);
         const paramMatch = new URLSearchParams(window.location.search).get("match");
-        const initialId = paramMatch && list.some((m) => m.match_id === paramMatch)
-          ? paramMatch
-          : list[0]?.match_id;
+        const initialId =
+          paramMatch && list.some((m) => m.match_id === paramMatch)
+            ? paramMatch
+            : list[0]?.match_id;
         if (initialId) {
           await loadMatch(initialId);
         } else {
@@ -82,6 +135,84 @@ export default function App() {
       active = false;
     };
   }, [loadMatch]);
+
+  const handleAccountFilterChange = useCallback(
+    async (acct: string) => {
+      setSelectedAccount(acct);
+      try {
+        const list = await listMatches(acct || undefined, searchQuery || undefined);
+        setMatches(list);
+        if (list.length > 0 && (!report || !list.some((m) => m.match_id === report.match_meta.match_id))) {
+          await loadMatch(list[0].match_id);
+        }
+      } catch {
+        // keep current view on transient filter error
+      }
+    },
+    [searchQuery, report, loadMatch]
+  );
+
+  const handleSearchChange = useCallback(
+    async (q: string) => {
+      setSearchQuery(q);
+      try {
+        const list = await listMatches(selectedAccount || undefined, q || undefined);
+        setMatches(list);
+      } catch {
+        // ignore transient search error
+      }
+    },
+    [selectedAccount]
+  );
+
+  const handleDeleteMatch = useCallback(
+    async (matchId: string, title: string) => {
+      if (!window.confirm(`Delete "${title}" from your local SQLite match library?`)) return;
+      try {
+        await deleteMatch(matchId);
+        const list = await refreshLibrary(selectedAccount, searchQuery);
+        if (report?.match_meta.match_id === matchId) {
+          if (list.length > 0) {
+            await loadMatch(list[0].match_id);
+          } else {
+            const allList = await refreshLibrary("", "");
+            setSelectedAccount("");
+            setSearchQuery("");
+            if (allList.length > 0) await loadMatch(allList[0].match_id);
+            else setReport(null);
+          }
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to delete match.");
+      }
+    },
+    [refreshLibrary, selectedAccount, searchQuery, report, loadMatch]
+  );
+
+  const handleSaveAccountTag = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!report) return;
+      const trimmed = accountDraft.trim();
+      if (!trimmed) {
+        setEditingAccount(false);
+        setAccountDraft(report.match_meta.pov_account);
+        return;
+      }
+      try {
+        await updateMatchMeta(report.match_meta.match_id, { pov_account: trimmed });
+        setReport({
+          ...report,
+          match_meta: { ...report.match_meta, pov_account: trimmed },
+        });
+        setEditingAccount(false);
+        await refreshLibrary(selectedAccount, searchQuery);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to update account tag.");
+      }
+    },
+    [report, accountDraft, refreshLibrary, selectedAccount, searchQuery]
+  );
 
   // Playback timer
   useEffect(() => {
@@ -175,11 +306,18 @@ export default function App() {
   const handleImported = async (newReport: ReviewReport) => {
     setShowImport(false);
     setReport(newReport);
+    setAccountDraft(newReport.match_meta.pov_account);
     setCurrentIndex(0);
     setActiveTab("turn");
     clearOverlay();
-    const list = await listMatches().catch(() => matches);
-    setMatches(list);
+    // Reset account filter if newly imported match belongs to a different account
+    const nextAcct =
+      selectedAccount &&
+      selectedAccount.toLowerCase() !== newReport.match_meta.pov_account.toLowerCase()
+        ? ""
+        : selectedAccount;
+    if (nextAcct !== selectedAccount) setSelectedAccount(nextAcct);
+    await refreshLibrary(nextAcct, searchQuery).catch(() => {});
     const url = new URL(window.location.href);
     url.searchParams.set("match", newReport.match_meta.match_id);
     window.history.replaceState({}, "", url.toString());
@@ -189,38 +327,74 @@ export default function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="brand-group">
+          <button
+            id="btn-topbar-sidebar"
+            type="button"
+            className="btn btn-secondary btn-sm sidebar-topbar-toggle"
+            onClick={() => {
+              if (window.innerWidth <= 1160) setMobileSidebarOpen((v) => !v);
+              else toggleSidebar();
+            }}
+            aria-label="Toggle Match Library sidebar"
+            title="Toggle Match Library"
+          >
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2 4H14M2 8H14M2 12H14" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+            </svg>
+          </button>
           <svg className="brand-mark" viewBox="0 0 36 36" aria-hidden="true">
-            <polygon
-              points="18,2 32,10 32,26 18,34 4,26 4,10"
-              fill="#1C1917"
-            />
-            <polygon
-              points="18,7 27,12.2 27,23.8 18,29 9,23.8 9,12.2"
-              fill="#D9A73E"
-            />
+            <polygon points="18,2 32,10 32,26 18,34 4,26 4,10" fill="#1C1917" />
+            <polygon points="18,7 27,12.2 27,23.8 18,29 9,23.8 9,12.2" fill="#D9A73E" />
             <circle cx="18" cy="18" r="4.5" fill="#FBF8F1" />
           </svg>
           <div>
             <h1 className="brand-title">CatanReview</h1>
-            <p className="brand-subtitle">Colonist.io 4-Player Post-Game Match Review</p>
+            <p className="brand-subtitle">
+              {report ? report.match_meta.title : "Colonist.io 4-Player Post-Game Match Review"}
+            </p>
           </div>
         </div>
 
         <div className="topbar-controls">
-          {matches.length > 0 && (
-            <select
-              id="match-switcher"
-              className="match-select"
-              value={report?.match_meta.match_id ?? ""}
-              onChange={(e) => loadMatch(e.target.value)}
-              aria-label="Select match"
-            >
-              {matches.map((m) => (
-                <option key={m.match_id} value={m.match_id}>
-                  {m.title} ({m.overall_grade})
-                </option>
-              ))}
-            </select>
+          {report && (
+            editingAccount ? (
+              <form className="account-edit-form" onSubmit={handleSaveAccountTag}>
+                <input
+                  id="edit-account-input"
+                  type="text"
+                  className="account-edit-input"
+                  value={accountDraft}
+                  onChange={(e) => setAccountDraft(e.target.value)}
+                  maxLength={64}
+                  autoFocus
+                  aria-label="Edit match Colonist account tag"
+                />
+                <button type="submit" className="btn btn-primary btn-sm">Save</button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setEditingAccount(false);
+                    setAccountDraft(report.match_meta.pov_account);
+                  }}
+                >
+                  Cancel
+                </button>
+              </form>
+            ) : (
+              <button
+                id="btn-edit-account-tag"
+                type="button"
+                className="account-tag-pill"
+                onClick={() => {
+                  setAccountDraft(report.match_meta.pov_account);
+                  setEditingAccount(true);
+                }}
+                title="Click to edit Colonist account tag"
+              >
+                @{report.match_meta.pov_account}
+              </button>
+            )
           )}
           <span className={`coach-badge ${coachMode === "llm" ? "llm" : ""}`}>
             {coachMode === "llm" ? "Coach: LLM + Engine" : "Coach: Local Engine"}
@@ -236,162 +410,200 @@ export default function App() {
         </div>
       </header>
 
-      {error && (
-        <main className="loading-state">
-          <h2 style={{ marginTop: 0, fontFamily: "var(--font-display)" }}>Unable to Load Review</h2>
-          <div className="error-box" style={{ textAlign: "left" }}>
-            {error}
-          </div>
-        </main>
-      )}
+      <div className="app-body-layout">
+        <MatchSidebar
+          matches={matches}
+          accounts={accounts}
+          selectedAccount={selectedAccount}
+          searchQuery={searchQuery}
+          activeMatchId={report?.match_meta.match_id ?? null}
+          collapsed={sidebarCollapsed}
+          mobileOpen={mobileSidebarOpen}
+          onToggleCollapse={toggleSidebar}
+          onCloseMobile={() => setMobileSidebarOpen(false)}
+          onAccountChange={handleAccountFilterChange}
+          onSearchChange={handleSearchChange}
+          onSelectMatch={loadMatch}
+          onDeleteMatch={handleDeleteMatch}
+          onOpenImport={() => setShowImport(true)}
+        />
 
-      {!error && loading && (
-        <main className="loading-state">
-          <h2 style={{ marginTop: 0, fontFamily: "var(--font-display)" }}>Analyzing 4-Player Match...</h2>
-          <p style={{ color: "var(--muted)", margin: 0 }}>
-            Replaying events, building public hand beliefs, and running CRN equity evaluations.
-          </p>
-        </main>
-      )}
-
-      {!error && !loading && report && currentSnapshot && (
-        <>
-          <section className="summary-strip" aria-label="Match scorecard summary">
-            <div className="summary-bar">
-              <div className="metrics-row">
-                <div className="metric-item">
-                  <span className="metric-label">Overall</span>
-                  <span className="metric-val">{report.summary.overall_grade}</span>
-                </div>
-                <div className="metric-item">
-                  <span className="metric-label">Placements</span>
-                  <span className="metric-val">{report.summary.placement_grade}</span>
-                </div>
-                <div className="metric-item">
-                  <span className="metric-label">Solo Score</span>
-                  <span className="metric-val mono">{report.summary.solo_score}</span>
-                </div>
-                <div className="metric-item">
-                  <span className="metric-label">Social &amp; Trade</span>
-                  <span className="metric-val mono">{report.summary.social_score}</span>
-                </div>
-                <div className="metric-item">
-                  <span className="metric-label">Dice Luck</span>
-                  <span
-                    className={`metric-val mono ${
-                      report.summary.dice_luck_delta >= 0 ? "pos" : "neg"
-                    }`}
-                  >
-                    {report.summary.dice_luck_delta >= 0 ? "+" : ""}
-                    {report.summary.dice_luck_delta.toFixed(1)}
-                  </span>
-                </div>
-                <div className="metric-item">
-                  <span className="metric-label">Winner</span>
-                  <span className="metric-val" style={{ fontSize: 17 }}>
-                    {report.summary.winner_name}
-                  </span>
-                </div>
+        <div className="app-main-area">
+          {error && (
+            <main className="loading-state">
+              <h2 style={{ marginTop: 0, fontFamily: "var(--font-display)" }}>Unable to Load Review</h2>
+              <div className="error-box" style={{ textAlign: "left" }}>
+                {error}
               </div>
+            </main>
+          )}
 
-              <ul className="takeaways-list">
-                {report.summary.top_takeaways.map((t, idx) => (
-                  <li key={idx}>{t}</li>
-                ))}
-              </ul>
-            </div>
-          </section>
+          {!error && loading && (
+            <main className="loading-state">
+              <h2 style={{ marginTop: 0, fontFamily: "var(--font-display)" }}>Analyzing 4-Player Match...</h2>
+              <p style={{ color: "var(--muted)", margin: 0 }}>
+                Replaying events, building public hand beliefs, and running CRN equity evaluations.
+              </p>
+            </main>
+          )}
 
-          <main className="workspace">
-            <div className="left-column">
-              <HexBoard
-                geometry={report.geometry}
-                turnSnapshot={currentSnapshot}
-                seatOrder={report.match_meta.players.map((p) => p.color)}
-                povColor={report.match_meta.pov_color}
-                overlayTargets={overlayTargets}
-                overlayDeltaLabel={overlayLabel}
-              />
+          {!error && !loading && !report && (
+            <main className="loading-state">
+              <h2 style={{ marginTop: 0, fontFamily: "var(--font-display)" }}>No Matches Stored Yet</h2>
+              <p style={{ color: "var(--muted)", margin: "0 0 16px" }}>
+                Import a match JSON or record a game with the passive Chrome extension to get started.
+              </p>
+              <button type="button" className="btn btn-primary" onClick={() => setShowImport(true)}>
+                Import Match JSON
+              </button>
+            </main>
+          )}
 
-              <WinProbChart
-                timeline={report.timeline}
-                players={report.match_meta.players}
-                currentIndex={currentIndex}
-                isPlaying={isPlaying}
-                onSelectIndex={(idx) => {
-                  clearOverlay();
-                  setIsPlaying(false);
-                  setCurrentIndex(idx);
-                }}
-                onTogglePlay={() => setIsPlaying((p) => !p)}
-                onJumpKeyMoment={jumpNextKeyMoment}
-              />
-            </div>
+          {!error && !loading && report && currentSnapshot && (
+            <>
+              <section className="summary-strip" aria-label="Match scorecard summary">
+                <div className="summary-bar">
+                  <div className="metrics-row">
+                    <div className="metric-item">
+                      <span className="metric-label">Overall</span>
+                      <span className="metric-val">{report.summary.overall_grade}</span>
+                    </div>
+                    <div className="metric-item">
+                      <span className="metric-label">Placements</span>
+                      <span className="metric-val">{report.summary.placement_grade}</span>
+                    </div>
+                    <div className="metric-item">
+                      <span className="metric-label">Solo Score</span>
+                      <span className="metric-val mono">{report.summary.solo_score}</span>
+                    </div>
+                    <div className="metric-item">
+                      <span className="metric-label">Social &amp; Trade</span>
+                      <span className="metric-val mono">{report.summary.social_score}</span>
+                    </div>
+                    <div className="metric-item">
+                      <span className="metric-label">Dice Luck</span>
+                      <span
+                        className={`metric-val mono ${
+                          report.summary.dice_luck_delta >= 0 ? "pos" : "neg"
+                        }`}
+                      >
+                        {report.summary.dice_luck_delta >= 0 ? "+" : ""}
+                        {report.summary.dice_luck_delta.toFixed(1)}
+                      </span>
+                    </div>
+                    <div className="metric-item">
+                      <span className="metric-label">Winner</span>
+                      <span className="metric-val" style={{ fontSize: 17 }}>
+                        {report.summary.winner_name}
+                      </span>
+                    </div>
+                  </div>
 
-            <aside className="panel inspector-panel" aria-label="Turn and social analysis inspector">
-              <div className="tab-bar" role="tablist">
-                {(
-                  [
-                    ["turn", "Turn Review"],
-                    ["social", "Social & Trades"],
-                    ["coach", "Ask Coach"],
-                    ["luck", "Luck & Stats"],
-                  ] as Array<[TabId, string]>
-                ).map(([id, label]) => (
-                  <button
-                    key={id}
-                    id={`tab-${id}`}
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === id}
-                    className={`tab-btn ${activeTab === id ? "active" : ""}`}
-                    onClick={() => setActiveTab(id)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
+                  <ul className="takeaways-list">
+                    {report.summary.top_takeaways.map((t, idx) => (
+                      <li key={idx}>{t}</li>
+                    ))}
+                  </ul>
+                </div>
+              </section>
 
-              {activeTab === "turn" && (
-                <TurnInspector
-                  snapshot={currentSnapshot}
-                  players={report.match_meta.players}
-                  placements={report.placements}
-                  selectedAltId={selectedAltId}
-                  onPreviewOverlay={(targets, label, id) => {
-                    setOverlayTargets(targets);
-                    setOverlayLabel(label);
-                    setSelectedAltId(id);
-                  }}
-                  onClearOverlay={clearOverlay}
-                />
-              )}
+              <main className="workspace">
+                <div className="left-column">
+                  <HexBoard
+                    geometry={report.geometry}
+                    turnSnapshot={currentSnapshot}
+                    seatOrder={report.match_meta.players.map((p) => p.color)}
+                    povColor={report.match_meta.pov_color}
+                    overlayTargets={overlayTargets}
+                    overlayDeltaLabel={overlayLabel}
+                  />
 
-              {activeTab === "social" && (
-                <SocialPanel
-                  social={report.social_analysis}
-                  players={report.match_meta.players}
-                  onJumpToTurn={jumpToTurn}
-                />
-              )}
+                  <WinProbChart
+                    timeline={report.timeline}
+                    players={report.match_meta.players}
+                    currentIndex={currentIndex}
+                    isPlaying={isPlaying}
+                    onSelectIndex={(idx) => {
+                      clearOverlay();
+                      setIsPlaying(false);
+                      setCurrentIndex(idx);
+                    }}
+                    onTogglePlay={() => setIsPlaying((p) => !p)}
+                    onJumpKeyMoment={jumpNextKeyMoment}
+                  />
+                </div>
 
-              {activeTab === "coach" && (
-                <CoachChat
-                  matchId={report.match_meta.match_id}
-                  currentTurn={currentSnapshot.turn}
-                  coachMode={report.match_meta.coach_mode}
-                  defaultStarters={starterQuestions}
-                />
-              )}
+                <aside className="panel inspector-panel" aria-label="Turn and social analysis inspector">
+                  <div className="tab-bar" role="tablist">
+                    {(
+                      [
+                        ["turn", "Turn Review"],
+                        ["social", "Social & Trades"],
+                        ["coach", "Ask Coach"],
+                        ["luck", "Luck & Stats"],
+                      ] as Array<[TabId, string]>
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        id={`tab-${id}`}
+                        type="button"
+                        role="tab"
+                        aria-selected={activeTab === id}
+                        className={`tab-btn ${activeTab === id ? "active" : ""}`}
+                        onClick={() => setActiveTab(id)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
 
-              {activeTab === "luck" && <LuckStatsPanel luck={report.luck_stats} />}
-            </aside>
-          </main>
-        </>
-      )}
+                  {activeTab === "turn" && (
+                    <TurnInspector
+                      snapshot={currentSnapshot}
+                      players={report.match_meta.players}
+                      placements={report.placements}
+                      selectedAltId={selectedAltId}
+                      onPreviewOverlay={(targets, label, id) => {
+                        setOverlayTargets(targets);
+                        setOverlayLabel(label);
+                        setSelectedAltId(id);
+                      }}
+                      onClearOverlay={clearOverlay}
+                    />
+                  )}
+
+                  {activeTab === "social" && (
+                    <SocialPanel
+                      social={report.social_analysis}
+                      players={report.match_meta.players}
+                      onJumpToTurn={jumpToTurn}
+                    />
+                  )}
+
+                  {activeTab === "coach" && (
+                    <CoachChat
+                      matchId={report.match_meta.match_id}
+                      currentTurn={currentSnapshot.turn}
+                      coachMode={report.match_meta.coach_mode}
+                      defaultStarters={starterQuestions}
+                    />
+                  )}
+
+                  {activeTab === "luck" && <LuckStatsPanel luck={report.luck_stats} />}
+                </aside>
+              </main>
+            </>
+          )}
+        </div>
+      </div>
 
       {showImport && (
-        <MatchImportModal onClose={() => setShowImport(false)} onImported={handleImported} />
+        <MatchImportModal
+          accounts={accounts}
+          defaultAccount={selectedAccount}
+          onClose={() => setShowImport(false)}
+          onImported={handleImported}
+        />
       )}
     </div>
   );

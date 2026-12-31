@@ -513,6 +513,7 @@ def build_sample_match() -> MatchTrace:
             "created_at": "2026-12-30T20:15:00Z",
             "title": "Friday Ranked 4P — Ore Scarcity & Table Politics",
             "pov_color": "red",
+            "pov_account": "Alex",
             "players": [
                 {"color": "red", "name": "Alex", "seat_index": 0},
                 {"color": "blue", "name": "Maya", "seat_index": 1},
@@ -607,11 +608,165 @@ def build_raw_colonist_fixture(trace: MatchTrace) -> dict:
     }
 
 
+def build_alt_sample_match() -> MatchTrace:
+    """Generate a second distinct, 100% rules-legal 4P match played on alt account Alex_Alt (blue)."""
+    terrains = [
+        "wheat", "wood", "ore",
+        "sheep", "ore", "brick", "sheep",
+        "brick", "wheat", "desert", "wheat", "wood",
+        "sheep", "wood", "ore", "brick",
+        "wood", "sheep", "wheat",
+    ]
+    numbers: list[Optional[int]] = [
+        8, 5, 9,
+        10, 6, 4, 11,
+        3, 9, None, 8, 10,
+        5, 4, 12, 6,
+        11, 2, 3,
+    ]
+    b = FixtureBuilder()
+    b.board = build_standard_board_spec(terrains=terrains, numbers=numbers)
+    b.graph = BoardGraph(b.board)
+    b.state = GameState(b.graph, seat_order=b.seat_order)
+    b.ts = 1767286400000
+
+    # Snake draft — Blue (Alex_Alt) prioritizes high-pip wheat/ore + diversity
+    for color, want, rnd in [
+        ("red", {"wood", "brick"}, 1),
+        ("blue", {"wheat", "ore", "sheep"}, 1),
+        ("orange", {"brick", "sheep"}, 1),
+        ("white", {"wood", "wheat"}, 1),
+        ("white", {"ore", "brick"}, 2),
+        ("orange", {"wheat", "ore"}, 2),
+        ("blue", {"wood", "brick", "wheat"}, 2),
+        ("red", {"sheep", "ore"}, 2),
+    ]:
+        vid = find_best_open_vertex(b.state, color, want)
+        b.emit({"type": "setup_settlement", "actor": color, "vertex_id": vid, "round_num": rnd})
+        b.emit({"type": "setup_road", "actor": color, "edge_id": pick_road_for_vertex(b.state, vid), "round_num": rnd})
+        b.turn += 1
+
+    b.chat("blue", "gg everyone, going for wheat/ore port tempo on the alt")
+    b.chat("orange", "nice setup, let's trade early")
+
+    did_good_trade = False
+    did_rob = False
+    while b.state.phase != "game_over" and b.turn < 120:
+        actor = b.state.active_player
+        p = b.state.players[actor]
+
+        if actor == "blue" and not did_rob and b.turn >= 14:
+            b.roll(actor, 7)
+            b.rob("blue", "red")
+            b.chat("blue", "blocking red before longest road runs away")
+            did_rob = True
+            b.auto_build(actor)
+            b.end_turn(actor)
+            continue
+
+        if actor == "blue" and not did_good_trade and b.turn >= 18:
+            b.roll(actor, b.productive_roll("blue"))
+            po = b.state.players["orange"]
+            b_spare = [r for r in RESOURCES if p.hand[r] >= 2]
+            o_has = [r for r in RESOURCES if po.hand[r] >= 1]
+            if b_spare and o_has:
+                gr = max(b_spare, key=lambda r: p.hand[r])
+                rr = next((r for r in o_has if r != gr), None)
+                if rr:
+                    b.chat("blue", f"Nora, 1 {gr} for 1 {rr}?")
+                    b.chat("orange", "sure, works for me")
+                    b.emit({
+                        "type": "trade_offer",
+                        "actor": "blue",
+                        "trade_id": "alt-tr-1",
+                        "give": {gr: 1},
+                        "receive": {rr: 1},
+                        "target_players": ["orange"],
+                    })
+                    b.emit({"type": "trade_response", "actor": "orange", "trade_id": "alt-tr-1", "response": "accept"})
+                    b.emit({
+                        "type": "trade_execute",
+                        "actor": "blue",
+                        "trade_id": "alt-tr-1",
+                        "partner": "orange",
+                        "give": {gr: 1},
+                        "receive": {rr: 1},
+                    })
+                    did_good_trade = True
+                    b.auto_build(actor)
+                    b.end_turn(actor)
+                    continue
+
+        # Favor blue strongly enough so Alex_Alt posts a clean win for account stats
+        prefer: Optional[Color] = "blue"
+        b.roll(actor, b.productive_roll(prefer))
+        for _ in range(3):
+            if b.state.phase == "game_over":
+                break
+            if not b.auto_build(actor):
+                traded = False
+                for gr in RESOURCES:
+                    rate = p.maritime_rate(gr)
+                    if p.hand[gr] >= rate:
+                        for rr in ("ore", "wheat", "brick", "wood", "sheep"):
+                            if rr != gr and b.state.bank[rr] > 0 and p.hand[rr] < 2:
+                                b.emit({
+                                    "type": "maritime_trade",
+                                    "actor": actor,
+                                    "give_resource": gr,
+                                    "give_count": rate,
+                                    "receive_resource": rr,
+                                    "receive_count": 1,
+                                })
+                                traded = True
+                                break
+                    if traded:
+                        break
+                if not traded:
+                    break
+        if b.state.phase == "game_over":
+            break
+        b.end_turn(actor)
+
+    winner = b.state.winner or max(b.seat_order, key=lambda c: b.state.total_vp(c))
+    final_vp = {c: b.state.total_vp(c) for c in b.seat_order}
+    b.chat(winner, "gg! good ports and fast cities")
+    b.emit({"type": "game_over", "actor": winner, "winner": winner, "final_vp": final_vp})
+
+    print(
+        f"Generated sample_4p_match_alt: turns={b.turn+1}, events={len(b.events)}, winner={winner} ({final_vp}), "
+        f"good_trade={did_good_trade}, rob={did_rob}"
+    )
+
+    return MatchTrace.model_validate(
+        {
+            "schema_version": "1.0",
+            "match_id": "sample-4p-002",
+            "source": "synthetic",
+            "created_at": "2026-12-31T18:30:00Z",
+            "title": "Weekend Ranked 4P — Port Comeback",
+            "pov_color": "white",
+            "pov_account": "Alex_Alt",
+            "players": [
+                {"color": "red", "name": "Liam", "seat_index": 0},
+                {"color": "blue", "name": "Devon", "seat_index": 1},
+                {"color": "orange", "name": "Nora", "seat_index": 2},
+                {"color": "white", "name": "Alex_Alt", "seat_index": 3},
+            ],
+            "board": b.board.model_dump(),
+            "events": b.events,
+        }
+    )
+
+
 def main() -> None:
     fixtures_dir = ROOT / "fixtures"
     fixtures_dir.mkdir(parents=True, exist_ok=True)
     trace = build_sample_match()
     (fixtures_dir / "sample_4p_match.json").write_text(trace.model_dump_json(indent=2), encoding="utf-8")
+
+    alt_trace = build_alt_sample_match()
+    (fixtures_dir / "sample_4p_match_alt.json").write_text(alt_trace.model_dump_json(indent=2), encoding="utf-8")
 
     raw_payload = build_raw_colonist_fixture(trace)
     (fixtures_dir / "sample_colonist_raw.json").write_text(json.dumps(raw_payload, indent=2), encoding="utf-8")

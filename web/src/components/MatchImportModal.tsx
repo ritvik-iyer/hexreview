@@ -1,14 +1,22 @@
 import React, { useRef, useState } from "react";
 import { importMatch } from "../api";
-import type { ReviewReport } from "../types";
+import type { AccountSummary, ReviewReport } from "../types";
 
 interface MatchImportModalProps {
+  accounts: AccountSummary[];
+  defaultAccount?: string;
   onClose: () => void;
   onImported: (report: ReviewReport) => void;
 }
 
-export const MatchImportModal: React.FC<MatchImportModalProps> = ({ onClose, onImported }) => {
+export const MatchImportModal: React.FC<MatchImportModalProps> = ({
+  accounts,
+  defaultAccount = "",
+  onClose,
+  onImported,
+}) => {
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const [accountOverride, setAccountOverride] = useState(defaultAccount);
   const [dragOver, setDragOver] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -19,7 +27,9 @@ export const MatchImportModal: React.FC<MatchImportModalProps> = ({ onClose, onI
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      const report = await importMatch(parsed);
+      const trimmed = accountOverride.trim();
+      const payload = trimmed ? { ...parsed, account_override: trimmed } : parsed;
+      const report = await importMatch(payload);
       onImported(report);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to import match JSON.");
@@ -50,6 +60,31 @@ export const MatchImportModal: React.FC<MatchImportModalProps> = ({ onClose, onI
           Drop either a canonical <code>MatchTrace v1</code> JSON file or a raw capture exported from the CatanReview Chrome extension (<code>format: &quot;colonist_raw&quot;</code>).
         </p>
 
+        <div>
+          <label
+            htmlFor="import-account-input"
+            style={{ display: "block", fontSize: 11.5, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.04em", color: "var(--muted)", marginBottom: 4 }}
+          >
+            Colonist Account tag (optional)
+          </label>
+          <input
+            id="import-account-input"
+            type="text"
+            className="chat-input"
+            style={{ width: "100%" }}
+            list="known-accounts-list"
+            placeholder="Leave blank to detect from match file"
+            value={accountOverride}
+            onChange={(e) => setAccountOverride(e.target.value)}
+            maxLength={64}
+          />
+          <datalist id="known-accounts-list">
+            {accounts.map((a) => (
+              <option key={a.account} value={a.account} />
+            ))}
+          </datalist>
+        </div>
+
         <div
           className={`dropzone ${dragOver ? "dragover" : ""}`}
           onDragOver={(e) => {
@@ -78,7 +113,7 @@ export const MatchImportModal: React.FC<MatchImportModalProps> = ({ onClose, onI
           />
           <strong>{uploading ? "Analyzing match..." : "Click to select or drop a .json file"}</strong>
           <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4 }}>
-            Analysis runs locally in ~3–5 seconds.
+            Saved to local SQLite database in ~3–5 seconds.
           </div>
         </div>
 

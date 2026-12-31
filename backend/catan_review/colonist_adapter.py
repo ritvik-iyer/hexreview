@@ -475,6 +475,10 @@ def parse_colonist_raw(payload: dict[str, Any]) -> MatchTrace:
         e["seq"] = i
 
     source = "colonist_ws" if has_ws_gameplay else "colonist_dom"
+    pov_player = next((p for p in players if p.color == pov_color), players[0])
+    raw_account = str(meta.get("account") or meta.get("youPlayerName") or "").strip()
+    pov_account = raw_account if raw_account else pov_player.name
+
     return MatchTrace.model_validate(
         {
             "schema_version": "1.0",
@@ -483,6 +487,7 @@ def parse_colonist_raw(payload: dict[str, Any]) -> MatchTrace:
             "created_at": created_at,
             "title": title,
             "pov_color": pov_color,
+            "pov_account": pov_account,
             "players": [p.model_dump() for p in players],
             "board": board.model_dump(),
             "events": events,
@@ -492,11 +497,23 @@ def parse_colonist_raw(payload: dict[str, Any]) -> MatchTrace:
 
 def detect_and_normalize(payload: dict[str, Any]) -> MatchTrace:
     """Accept either canonical MatchTrace v1 JSON or raw Colonist extension capture JSON."""
+    override_raw = payload.get("account_override")
+    account_override = str(override_raw).strip() if isinstance(override_raw, str) and override_raw.strip() else None
+
+    trace: MatchTrace
     if payload.get("schema_version") == "1.0" and "board" in payload and "events" in payload:
-        return MatchTrace.model_validate(payload)
-    if payload.get("format") == "colonist_raw" or "ws_frames" in payload or "dom_logs" in payload:
-        return parse_colonist_raw(payload)
-    raise ValueError(
-        "Unrecognized match format. Expected canonical MatchTrace v1 (schema_version='1.0') "
-        "or raw Colonist capture (format='colonist_raw')."
-    )
+        trace = MatchTrace.model_validate(payload)
+    elif payload.get("format") == "colonist_raw" or "ws_frames" in payload or "dom_logs" in payload:
+        trace = parse_colonist_raw(payload)
+    else:
+        raise ValueError(
+            "Unrecognized match format. Expected canonical MatchTrace v1 (schema_version='1.0') "
+            "or raw Colonist capture (format='colonist_raw')."
+        )
+
+    if account_override:
+        trace.pov_account = account_override
+    elif not trace.pov_account:
+        pov_player = next((p for p in trace.players if p.color == trace.pov_color), trace.players[0])
+        trace.pov_account = pov_player.name
+    return trace

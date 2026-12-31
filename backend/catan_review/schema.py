@@ -217,6 +217,7 @@ class MatchTrace(BaseModel):
     created_at: str
     title: Optional[str] = None
     pov_color: Color
+    pov_account: Optional[str] = None
     players: list[PlayerInfo] = Field(min_length=4, max_length=4)
     board: BoardSpec
     events: list[MatchEvent]
@@ -515,6 +516,7 @@ class MatchMeta(BaseModel):
     source: str
     created_at: str
     pov_color: Color
+    pov_account: str
     players: list[PlayerInfo]
     analysis_ms: int
     coach_mode: Literal["llm", "local_engine"]
@@ -536,11 +538,30 @@ class MatchListItem(BaseModel):
     source: str
     created_at: str
     pov_color: Color
+    pov_account: str
     winner: Color
+    winner_name: str
+    pov_won: bool
     overall_grade: str
+    placement_grade: str
+    solo_score: int
     social_score: int
     total_turns: int
     players: list[PlayerInfo]
+
+
+class AccountSummary(BaseModel):
+    account: str
+    match_count: int
+    wins: int
+    win_rate: float
+    avg_solo_score: float
+    avg_social_score: float
+
+
+class MatchUpdateRequest(BaseModel):
+    pov_account: Optional[str] = Field(default=None, max_length=64)
+    title: Optional[str] = Field(default=None, max_length=140)
 
 
 class CoachRequest(BaseModel):

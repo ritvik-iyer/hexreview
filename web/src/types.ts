@@ -303,6 +303,7 @@ export interface MatchMeta {
   source: string;
   created_at: string;
   pov_color: Color;
+  pov_account: string;
   players: PlayerInfo[];
   analysis_ms: number;
   coach_mode: "llm" | "local_engine";
@@ -324,11 +325,25 @@ export interface MatchListItem {
   source: string;
   created_at: string;
   pov_color: Color;
+  pov_account: string;
   winner: Color;
+  winner_name: string;
+  pov_won: boolean;
   overall_grade: string;
+  placement_grade: string;
+  solo_score: number;
   social_score: number;
   total_turns: number;
   players: PlayerInfo[];
+}
+
+export interface AccountSummary {
+  account: string;
+  match_count: number;
+  wins: number;
+  win_rate: number;
+  avg_solo_score: number;
+  avg_social_score: number;
 }
 
 export interface CoachResponse {

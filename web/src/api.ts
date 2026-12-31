@@ -1,4 +1,4 @@
-import type { CoachResponse, MatchListItem, ReviewReport } from "./types";
+import type { AccountSummary, CoachResponse, MatchListItem, ReviewReport } from "./types";
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? "";
 
@@ -23,14 +23,31 @@ export const PLAYER_TEXT_COLORS: Record<string, string> = {
   white: "#475569",
 };
 
-export async function getHealth(): Promise<{ status: string; coach_mode: string; llm_provider: string }> {
+export async function getHealth(): Promise<{
+  status: string;
+  storage?: string;
+  coach_mode: string;
+  llm_provider: string;
+  matches_count: number;
+  accounts_count?: number;
+}> {
   const r = await fetch(`${API_BASE}/api/health`);
   if (!r.ok) throw new Error(`Health check failed (${r.status})`);
   return r.json();
 }
 
-export async function listMatches(): Promise<MatchListItem[]> {
-  const r = await fetch(`${API_BASE}/api/matches`);
+export async function listAccounts(): Promise<AccountSummary[]> {
+  const r = await fetch(`${API_BASE}/api/accounts`);
+  if (!r.ok) throw new Error(`Failed to load accounts (${r.status})`);
+  return r.json();
+}
+
+export async function listMatches(account?: string, search?: string): Promise<MatchListItem[]> {
+  const params = new URLSearchParams();
+  if (account && account.trim()) params.set("account", account.trim());
+  if (search && search.trim()) params.set("search", search.trim());
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  const r = await fetch(`${API_BASE}/api/matches${qs}`);
   if (!r.ok) throw new Error(`Failed to load matches (${r.status})`);
   return r.json();
 }
@@ -53,6 +70,29 @@ export async function importMatch(payload: unknown): Promise<ReviewReport> {
     throw new Error(err.detail ?? `Import failed (${r.status})`);
   }
   return r.json();
+}
+
+export async function updateMatchMeta(
+  matchId: string,
+  patch: { pov_account?: string; title?: string }
+): Promise<MatchListItem> {
+  const r = await fetch(`${API_BASE}/api/matches/${encodeURIComponent(matchId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({ detail: `HTTP ${r.status}` }));
+    throw new Error(err.detail ?? `Update failed (${r.status})`);
+  }
+  return r.json();
+}
+
+export async function deleteMatch(matchId: string): Promise<void> {
+  const r = await fetch(`${API_BASE}/api/matches/${encodeURIComponent(matchId)}`, {
+    method: "DELETE",
+  });
+  if (!r.ok) throw new Error(`Failed to delete match (${r.status})`);
 }
 
 export async function askCoach(matchId: string, turn: number, question: string): Promise<CoachResponse> {

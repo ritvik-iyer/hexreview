@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
@@ -12,7 +12,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from .analyzer import analyze_match
 from .coach import CoachService
 from .colonist_adapter import detect_and_normalize
-from .schema import CoachRequest, CoachResponse, MatchListItem, ReviewReport
+from .schema import (
+    AccountSummary,
+    CoachRequest,
+    CoachResponse,
+    MatchListItem,
+    MatchUpdateRequest,
+    ReviewReport,
+)
 from .storage import MatchStorage
 
 load_dotenv()
@@ -47,16 +54,27 @@ app.add_middleware(
 def health() -> dict[str, Any]:
     return {
         "status": "ok",
+        "storage": "sqlite",
         "coach_mode": coach_service.mode,
         "llm_provider": coach_service.provider,
-        "matches_count": len(storage.list_matches()),
+        "matches_count": storage.count_matches(),
+        "accounts_count": len(storage.list_accounts()),
     }
 
 
-@app.get("/api/matches", response_model=list[MatchListItem])
-def list_matches() -> list[MatchListItem]:
+@app.get("/api/accounts", response_model=list[AccountSummary])
+def list_accounts() -> list[AccountSummary]:
     storage.seed_sample_if_empty(lambda trace: analyze_match(trace, coach_mode=coach_service.mode))
-    return storage.list_matches()
+    return storage.list_accounts()
+
+
+@app.get("/api/matches", response_model=list[MatchListItem])
+def list_matches(
+    account: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+) -> list[MatchListItem]:
+    storage.seed_sample_if_empty(lambda trace: analyze_match(trace, coach_mode=coach_service.mode))
+    return storage.list_matches(account=account, search=search)
 
 
 @app.post("/api/matches/import", response_model=ReviewReport)
@@ -66,9 +84,8 @@ def import_match(payload: dict[str, Any]) -> ReviewReport:
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid match payload: {exc}") from exc
 
-    storage.save_trace(trace)
     report = analyze_match(trace, coach_mode=coach_service.mode)
-    storage.save_report(report)
+    storage.save_match(trace, report)
     return report
 
 
@@ -82,8 +99,20 @@ def get_review(match_id: str, reanalyze: bool = Query(default=False)) -> ReviewR
     if trace is None:
         raise HTTPException(status_code=404, detail=f"Match '{match_id}' not found")
     report = analyze_match(trace, coach_mode=coach_service.mode)
-    storage.save_report(report)
+    storage.save_match(trace, report)
     return report
+
+
+@app.patch("/api/matches/{match_id}", response_model=MatchListItem)
+def update_match(match_id: str, req: MatchUpdateRequest) -> MatchListItem:
+    updated = storage.update_match_meta(
+        match_id,
+        pov_account=req.pov_account,
+        title=req.title,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Match '{match_id}' not found")
+    return updated
 
 
 @app.post("/api/matches/{match_id}/coach", response_model=CoachResponse)
@@ -94,7 +123,7 @@ async def ask_coach(match_id: str, req: CoachRequest) -> CoachResponse:
         if trace is None:
             raise HTTPException(status_code=404, detail=f"Match '{match_id}' not found")
         report = analyze_match(trace, coach_mode=coach_service.mode)
-        storage.save_report(report)
+        storage.save_match(trace, report)
     return await coach_service.answer_question(report, req.turn, req.question)
 
 

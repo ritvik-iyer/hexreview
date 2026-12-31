@@ -16,6 +16,8 @@ export interface RecordedMatch {
     url: string;
     eventCount: number;
     status: "recording" | "completed";
+    account?: string;
+    youPlayerName?: string;
   };
   ws_frames: Array<{ direction: string; timestamp_ms: number; payload: unknown }>;
   dom_logs: DomLogEntry[];
@@ -28,9 +30,41 @@ const deduper = new LogDeduplicator();
 let gameId = extractGameIdFromUrl(window.location.href);
 let turnCounter = 0;
 let flushTimer: number | null = null;
+let cachedActiveAccount = "";
 let recording: RecordedMatch = createEmptyMatch(gameId);
 
+chrome.storage.local.get(["activeAccount"], (res) => {
+  if (typeof res.activeAccount === "string") {
+    cachedActiveAccount = res.activeAccount.trim();
+  }
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.activeAccount) {
+    const val = changes.activeAccount.newValue;
+    cachedActiveAccount = typeof val === "string" ? val.trim() : "";
+  }
+});
+
+function detectVisibleUsername(): string | undefined {
+  const selectors = [
+    "[data-testid='profile-username']",
+    "[class*='profile'][class*='name']",
+    "[class*='header'][class*='username']",
+  ];
+  for (const sel of selectors) {
+    const el = document.querySelector(sel);
+    const txt = el?.textContent?.trim();
+    if (txt && txt.length >= 2 && txt.length <= 32) {
+      return txt;
+    }
+  }
+  return undefined;
+}
+
 function createEmptyMatch(id: string): RecordedMatch {
+  const detected = detectVisibleUsername();
+  const acct = cachedActiveAccount || detected;
   return {
     format: "colonist_raw",
     metadata: {
@@ -40,6 +74,7 @@ function createEmptyMatch(id: string): RecordedMatch {
       url: window.location.href,
       eventCount: 0,
       status: "recording",
+      ...(acct ? { account: acct, youPlayerName: acct } : {}),
     },
     ws_frames: [],
     dom_logs: [],
@@ -50,6 +85,11 @@ function scheduleFlush(): void {
   if (flushTimer !== null) return;
   flushTimer = window.setTimeout(() => {
     flushTimer = null;
+    const acct = cachedActiveAccount || recording.metadata.account || detectVisibleUsername();
+    if (acct) {
+      recording.metadata.account = acct;
+      recording.metadata.youPlayerName = acct;
+    }
     recording.metadata.eventCount = recording.ws_frames.length + recording.dom_logs.length;
     const key = `match:${recording.metadata.gameId}`;
     chrome.storage.local.set({ [key]: recording }, () => {

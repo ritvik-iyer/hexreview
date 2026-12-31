@@ -393,6 +393,7 @@ def analyze_match(
             f"Dice luck ran {pov_luck.delta_cards:+.1f} cards vs expected ({pov_luck.actual_cards} collected vs {pov_luck.expected_cards:.1f} expected)."
         )
 
+    pov_account = (trace.pov_account or name_map.get(pov) or pov).strip()
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
     return ReviewReport(
@@ -402,6 +403,7 @@ def analyze_match(
             source=trace.source,
             created_at=trace.created_at,
             pov_color=pov,
+            pov_account=pov_account,
             players=trace.players,
             analysis_ms=elapsed_ms,
             coach_mode=coach_mode,

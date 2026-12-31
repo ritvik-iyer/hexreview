@@ -1,0 +1,1511 @@
+{
+  "schema_version": "1.0",
+  "match_id": "sample-4p-002",
+  "source": "synthetic",
+  "created_at": "2026-12-31T18:30:00Z",
+  "title": "Weekend Ranked 4P — Port Comeback",
+  "pov_color": "white",
+  "pov_account": "Alex_Alt",
+  "players": [
+    {
+      "color": "red",
+      "name": "Liam",
+      "seat_index": 0
+    },
+    {
+      "color": "blue",
+      "name": "Devon",
+      "seat_index": 1
+    },
+    {
+      "color": "orange",
+      "name": "Nora",
+      "seat_index": 2
+    },
+    {
+      "color": "white",
+      "name": "Alex_Alt",
+      "seat_index": 3
+    }
+  ],
+  "board": {
+    "hexes": [
+      {
+        "id": 0,
+        "q": 0,
+        "r": -2,
+        "terrain": "wheat",
+        "number": 8
+      },
+      {
+        "id": 1,
+        "q": 1,
+        "r": -2,
+        "terrain": "wood",
+        "number": 5
+      },
+      {
+        "id": 2,
+        "q": 2,
+        "r": -2,
+        "terrain": "ore",
+        "number": 9
+      },
+      {
+        "id": 3,
+        "q": -1,
+        "r": -1,
+        "terrain": "sheep",
+        "number": 10
+      },
+      {
+        "id": 4,
+        "q": 0,
+        "r": -1,
+        "terrain": "ore",
+        "number": 6
+      },
+      {
+        "id": 5,
+        "q": 1,
+        "r": -1,
+        "terrain": "brick",
+        "number": 4
+      },
+      {
+        "id": 6,
+        "q": 2,
+        "r": -1,
+        "terrain": "sheep",
+        "number": 11
+      },
+      {
+        "id": 7,
+        "q": -2,
+        "r": 0,
+        "terrain": "brick",
+        "number": 3
+      },
+      {
+        "id": 8,
+        "q": -1,
+        "r": 0,
+        "terrain": "wheat",
+        "number": 9
+      },
+      {
+        "id": 9,
+        "q": 0,
+        "r": 0,
+        "terrain": "desert",
+        "number": null
+      },
+      {
+        "id": 10,
+        "q": 1,
+        "r": 0,
+        "terrain": "wheat",
+        "number": 8
+      },
+      {
+        "id": 11,
+        "q": 2,
+        "r": 0,
+        "terrain": "wood",
+        "number": 10
+      },
+      {
+        "id": 12,
+        "q": -2,
+        "r": 1,
+        "terrain": "sheep",
+        "number": 5
+      },
+      {
+        "id": 13,
+        "q": -1,
+        "r": 1,
+        "terrain": "wood",
+        "number": 4
+      },
+      {
+        "id": 14,
+        "q": 0,
+        "r": 1,
+        "terrain": "ore",
+        "number": 12
+      },
+      {
+        "id": 15,
+        "q": 1,
+        "r": 1,
+        "terrain": "brick",
+        "number": 6
+      },
+      {
+        "id": 16,
+        "q": -2,
+        "r": 2,
+        "terrain": "wood",
+        "number": 11
+      },
+      {
+        "id": 17,
+        "q": -1,
+        "r": 2,
+        "terrain": "sheep",
+        "number": 2
+      },
+      {
+        "id": 18,
+        "q": 0,
+        "r": 2,
+        "terrain": "wheat",
+        "number": 3
+      }
+    ],
+    "ports": [
+      {
+        "id": 0,
+        "edge_id": 3,
+        "vertices": [
+          1,
+          5
+        ],
+        "port_type": "3:1"
+      },
+      {
+        "id": 1,
+        "edge_id": 9,
+        "vertices": [
+          6,
+          10
+        ],
+        "port_type": "wheat"
+      },
+      {
+        "id": 2,
+        "edge_id": 32,
+        "vertices": [
+          20,
+          26
+        ],
+        "port_type": "ore"
+      },
+      {
+        "id": 3,
+        "edge_id": 61,
+        "vertices": [
+          42,
+          46
+        ],
+        "port_type": "3:1"
+      },
+      {
+        "id": 4,
+        "edge_id": 70,
+        "vertices": [
+          49,
+          53
+        ],
+        "port_type": "sheep"
+      },
+      {
+        "id": 5,
+        "edge_id": 67,
+        "vertices": [
+          48,
+          51
+        ],
+        "port_type": "3:1"
+      },
+      {
+        "id": 6,
+        "edge_id": 49,
+        "vertices": [
+          33,
+          38
+        ],
+        "port_type": "3:1"
+      },
+      {
+        "id": 7,
+        "edge_id": 23,
+        "vertices": [
+          16,
+          21
+        ],
+        "port_type": "brick"
+      },
+      {
+        "id": 8,
+        "edge_id": 6,
+        "vertices": [
+          3,
+          7
+        ],
+        "port_type": "wood"
+      }
+    ],
+    "initial_robber_hex": 9
+  },
+  "events": [
+    {
+      "seq": 0,
+      "turn": 0,
+      "actor": "red",
+      "timestamp_ms": 1767286400000,
+      "type": "setup_settlement",
+      "vertex_id": 31,
+      "round_num": 1
+    },
+    {
+      "seq": 1,
+      "turn": 0,
+      "actor": "red",
+      "timestamp_ms": 1767286401800,
+      "type": "setup_road",
+      "edge_id": 37,
+      "round_num": 1
+    },
+    {
+      "seq": 2,
+      "turn": 1,
+      "actor": "blue",
+      "timestamp_ms": 1767286403600,
+      "type": "setup_settlement",
+      "vertex_id": 12,
+      "round_num": 1
+    },
+    {
+      "seq": 3,
+      "turn": 1,
+      "actor": "blue",
+      "timestamp_ms": 1767286405400,
+      "type": "setup_road",
+      "edge_id": 12,
+      "round_num": 1
+    },
+    {
+      "seq": 4,
+      "turn": 2,
+      "actor": "orange",
+      "timestamp_ms": 1767286407200,
+      "type": "setup_settlement",
+      "vertex_id": 19,
+      "round_num": 1
+    },
+    {
+      "seq": 5,
+      "turn": 2,
+      "actor": "orange",
+      "timestamp_ms": 1767286409000,
+      "type": "setup_road",
+      "edge_id": 21,
+      "round_num": 1
+    },
+    {
+      "seq": 6,
+      "turn": 3,
+      "actor": "white",
+      "timestamp_ms": 1767286410800,
+      "type": "setup_settlement",
+      "vertex_id": 34,
+      "round_num": 1
+    },
+    {
+      "seq": 7,
+      "turn": 3,
+      "actor": "white",
+      "timestamp_ms": 1767286412600,
+      "type": "setup_road",
+      "edge_id": 41,
+      "round_num": 1
+    },
+    {
+      "seq": 8,
+      "turn": 4,
+      "actor": "white",
+      "timestamp_ms": 1767286414400,
+      "type": "setup_settlement",
+      "vertex_id": 13,
+      "round_num": 2
+    },
+    {
+      "seq": 9,
+      "turn": 4,
+      "actor": "white",
+      "timestamp_ms": 1767286416200,
+      "type": "setup_road",
+      "edge_id": 13,
+      "round_num": 2
+    },
+    {
+      "seq": 10,
+      "turn": 5,
+      "actor": "orange",
+      "timestamp_ms": 1767286418000,
+      "type": "setup_settlement",
+      "vertex_id": 41,
+      "round_num": 2
+    },
+    {
+      "seq": 11,
+      "turn": 5,
+      "actor": "orange",
+      "timestamp_ms": 1767286419800,
+      "type": "setup_road",
+      "edge_id": 52,
+      "round_num": 2
+    },
+    {
+      "seq": 12,
+      "turn": 6,
+      "actor": "blue",
+      "timestamp_ms": 1767286421600,
+      "type": "setup_settlement",
+      "vertex_id": 22,
+      "round_num": 2
+    },
+    {
+      "seq": 13,
+      "turn": 6,
+      "actor": "blue",
+      "timestamp_ms": 1767286423400,
+      "type": "setup_road",
+      "edge_id": 25,
+      "round_num": 2
+    },
+    {
+      "seq": 14,
+      "turn": 7,
+      "actor": "red",
+      "timestamp_ms": 1767286425200,
+      "type": "setup_settlement",
+      "vertex_id": 40,
+      "round_num": 2
+    },
+    {
+      "seq": 15,
+      "turn": 7,
+      "actor": "red",
+      "timestamp_ms": 1767286427000,
+      "type": "setup_road",
+      "edge_id": 51,
+      "round_num": 2
+    },
+    {
+      "seq": 16,
+      "turn": 8,
+      "actor": "blue",
+      "timestamp_ms": 1767286428800,
+      "type": "chat_message",
+      "text": "gg everyone, going for wheat/ore port tempo on the alt"
+    },
+    {
+      "seq": 17,
+      "turn": 8,
+      "actor": "orange",
+      "timestamp_ms": 1767286430600,
+      "type": "chat_message",
+      "text": "nice setup, let's trade early"
+    },
+    {
+      "seq": 18,
+      "turn": 8,
+      "actor": "red",
+      "timestamp_ms": 1767286432400,
+      "type": "roll_dice",
+      "die1": 4,
+      "die2": 5,
+      "total": 9
+    },
+    {
+      "seq": 19,
+      "turn": 8,
+      "actor": "red",
+      "timestamp_ms": 1767286434200,
+      "type": "end_turn"
+    },
+    {
+      "seq": 20,
+      "turn": 9,
+      "actor": "blue",
+      "timestamp_ms": 1767286436000,
+      "type": "roll_dice",
+      "die1": 1,
+      "die2": 3,
+      "total": 4
+    },
+    {
+      "seq": 21,
+      "turn": 9,
+      "actor": "blue",
+      "timestamp_ms": 1767286437800,
+      "type": "end_turn"
+    },
+    {
+      "seq": 22,
+      "turn": 10,
+      "actor": "orange",
+      "timestamp_ms": 1767286439600,
+      "type": "roll_dice",
+      "die1": 4,
+      "die2": 6,
+      "total": 10
+    },
+    {
+      "seq": 23,
+      "turn": 10,
+      "actor": "orange",
+      "timestamp_ms": 1767286441400,
+      "type": "end_turn"
+    },
+    {
+      "seq": 24,
+      "turn": 11,
+      "actor": "white",
+      "timestamp_ms": 1767286443200,
+      "type": "roll_dice",
+      "die1": 1,
+      "die2": 3,
+      "total": 4
+    },
+    {
+      "seq": 25,
+      "turn": 11,
+      "actor": "white",
+      "timestamp_ms": 1767286445000,
+      "type": "build_road",
+      "edge_id": 7,
+      "free": false
+    },
+    {
+      "seq": 26,
+      "turn": 11,
+      "actor": "white",
+      "timestamp_ms": 1767286446800,
+      "type": "build_road",
+      "edge_id": 1,
+      "free": false
+    },
+    {
+      "seq": 27,
+      "turn": 11,
+      "actor": "white",
+      "timestamp_ms": 1767286448600,
+      "type": "build_road",
+      "edge_id": 0,
+      "free": false
+    },
+    {
+      "seq": 28,
+      "turn": 11,
+      "actor": "white",
+      "timestamp_ms": 1767286450400,
+      "type": "end_turn"
+    },
+    {
+      "seq": 29,
+      "turn": 12,
+      "actor": "red",
+      "timestamp_ms": 1767286452200,
+      "type": "roll_dice",
+      "die1": 2,
+      "die2": 3,
+      "total": 5
+    },
+    {
+      "seq": 30,
+      "turn": 12,
+      "actor": "red",
+      "timestamp_ms": 1767286454000,
+      "type": "maritime_trade",
+      "give_resource": "wood",
+      "give_count": 4,
+      "receive_resource": "ore",
+      "receive_count": 1
+    },
+    {
+      "seq": 31,
+      "turn": 12,
+      "actor": "red",
+      "timestamp_ms": 1767286455800,
+      "type": "end_turn"
+    },
+    {
+      "seq": 32,
+      "turn": 13,
+      "actor": "blue",
+      "timestamp_ms": 1767286457600,
+      "type": "roll_dice",
+      "die1": 4,
+      "die2": 6,
+      "total": 10
+    },
+    {
+      "seq": 33,
+      "turn": 13,
+      "actor": "blue",
+      "timestamp_ms": 1767286459400,
+      "type": "maritime_trade",
+      "give_resource": "sheep",
+      "give_count": 4,
+      "receive_resource": "ore",
+      "receive_count": 1
+    },
+    {
+      "seq": 34,
+      "turn": 13,
+      "actor": "blue",
+      "timestamp_ms": 1767286461200,
+      "type": "end_turn"
+    },
+    {
+      "seq": 35,
+      "turn": 14,
+      "actor": "orange",
+      "timestamp_ms": 1767286463000,
+      "type": "roll_dice",
+      "die1": 3,
+      "die2": 5,
+      "total": 8
+    },
+    {
+      "seq": 36,
+      "turn": 14,
+      "actor": "orange",
+      "timestamp_ms": 1767286464800,
+      "type": "end_turn"
+    },
+    {
+      "seq": 37,
+      "turn": 15,
+      "actor": "white",
+      "timestamp_ms": 1767286466600,
+      "type": "roll_dice",
+      "die1": 1,
+      "die2": 3,
+      "total": 4
+    },
+    {
+      "seq": 38,
+      "turn": 15,
+      "actor": "white",
+      "timestamp_ms": 1767286468400,
+      "type": "build_settlement",
+      "vertex_id": 4
+    },
+    {
+      "seq": 39,
+      "turn": 15,
+      "actor": "white",
+      "timestamp_ms": 1767286470200,
+      "type": "end_turn"
+    },
+    {
+      "seq": 40,
+      "turn": 16,
+      "actor": "red",
+      "timestamp_ms": 1767286472000,
+      "type": "roll_dice",
+      "die1": 4,
+      "die2": 6,
+      "total": 10
+    },
+    {
+      "seq": 41,
+      "turn": 16,
+      "actor": "red",
+      "timestamp_ms": 1767286473800,
+      "type": "end_turn"
+    },
+    {
+      "seq": 42,
+      "turn": 17,
+      "actor": "blue",
+      "timestamp_ms": 1767286475600,
+      "type": "roll_dice",
+      "die1": 3,
+      "die2": 4,
+      "total": 7
+    },
+    {
+      "seq": 43,
+      "turn": 17,
+      "actor": "blue",
+      "timestamp_ms": 1767286477400,
+      "type": "discard",
+      "cards": {
+        "brick": 1,
+        "sheep": 3
+      }
+    },
+    {
+      "seq": 44,
+      "turn": 17,
+      "actor": "blue",
+      "timestamp_ms": 1767286479200,
+      "type": "move_robber",
+      "hex_id": 10,
+      "victim": "red"
+    },
+    {
+      "seq": 45,
+      "turn": 17,
+      "actor": "blue",
+      "timestamp_ms": 1767286481000,
+      "type": "steal",
+      "victim": "red",
+      "resource": "wood"
+    },
+    {
+      "seq": 46,
+      "turn": 17,
+      "actor": "blue",
+      "timestamp_ms": 1767286482800,
+      "type": "chat_message",
+      "text": "blocking red before longest road runs away"
+    },
+    {
+      "seq": 47,
+      "turn": 17,
+      "actor": "blue",
+      "timestamp_ms": 1767286484600,
+      "type": "end_turn"
+    },
+    {
+      "seq": 48,
+      "turn": 18,
+      "actor": "orange",
+      "timestamp_ms": 1767286486400,
+      "type": "roll_dice",
+      "die1": 2,
+      "die2": 4,
+      "total": 6
+    },
+    {
+      "seq": 49,
+      "turn": 18,
+      "actor": "orange",
+      "timestamp_ms": 1767286488200,
+      "type": "maritime_trade",
+      "give_resource": "brick",
+      "give_count": 4,
+      "receive_resource": "ore",
+      "receive_count": 1
+    },
+    {
+      "seq": 50,
+      "turn": 18,
+      "actor": "orange",
+      "timestamp_ms": 1767286490000,
+      "type": "end_turn"
+    },
+    {
+      "seq": 51,
+      "turn": 19,
+      "actor": "white",
+      "timestamp_ms": 1767286491800,
+      "type": "roll_dice",
+      "die1": 2,
+      "die2": 3,
+      "total": 5
+    },
+    {
+      "seq": 52,
+      "turn": 19,
+      "actor": "white",
+      "timestamp_ms": 1767286493600,
+      "type": "end_turn"
+    },
+    {
+      "seq": 53,
+      "turn": 20,
+      "actor": "red",
+      "timestamp_ms": 1767286495400,
+      "type": "roll_dice",
+      "die1": 3,
+      "die2": 5,
+      "total": 8
+    },
+    {
+      "seq": 54,
+      "turn": 20,
+      "actor": "red",
+      "timestamp_ms": 1767286497200,
+      "type": "build_road",
+      "edge_id": 30,
+      "free": false
+    },
+    {
+      "seq": 55,
+      "turn": 20,
+      "actor": "red",
+      "timestamp_ms": 1767286499000,
+      "type": "end_turn"
+    },
+    {
+      "seq": 56,
+      "turn": 21,
+      "actor": "blue",
+      "timestamp_ms": 1767286500800,
+      "type": "roll_dice",
+      "die1": 1,
+      "die2": 3,
+      "total": 4
+    },
+    {
+      "seq": 57,
+      "turn": 21,
+      "actor": "blue",
+      "timestamp_ms": 1767286502600,
+      "type": "chat_message",
+      "text": "Nora, 1 wheat for 1 brick?"
+    },
+    {
+      "seq": 58,
+      "turn": 21,
+      "actor": "orange",
+      "timestamp_ms": 1767286504400,
+      "type": "chat_message",
+      "text": "sure, works for me"
+    },
+    {
+      "seq": 59,
+      "turn": 21,
+      "actor": "blue",
+      "timestamp_ms": 1767286506200,
+      "type": "trade_offer",
+      "trade_id": "alt-tr-1",
+      "give": {
+        "wheat": 1
+      },
+      "receive": {
+        "brick": 1
+      },
+      "target_players": [
+        "orange"
+      ],
+      "counter_of": null
+    },
+    {
+      "seq": 60,
+      "turn": 21,
+      "actor": "orange",
+      "timestamp_ms": 1767286508000,
+      "type": "trade_response",
+      "trade_id": "alt-tr-1",
+      "response": "accept"
+    },
+    {
+      "seq": 61,
+      "turn": 21,
+      "actor": "blue",
+      "timestamp_ms": 1767286509800,
+      "type": "trade_execute",
+      "trade_id": "alt-tr-1",
+      "partner": "orange",
+      "give": {
+        "wheat": 1
+      },
+      "receive": {
+        "brick": 1
+      }
+    },
+    {
+      "seq": 62,
+      "turn": 21,
+      "actor": "blue",
+      "timestamp_ms": 1767286511600,
+      "type": "build_road",
+      "edge_id": 11,
+      "free": false
+    },
+    {
+      "seq": 63,
+      "turn": 21,
+      "actor": "blue",
+      "timestamp_ms": 1767286513400,
+      "type": "end_turn"
+    },
+    {
+      "seq": 64,
+      "turn": 22,
+      "actor": "orange",
+      "timestamp_ms": 1767286515200,
+      "type": "roll_dice",
+      "die1": 2,
+      "die2": 4,
+      "total": 6
+    },
+    {
+      "seq": 65,
+      "turn": 22,
+      "actor": "orange",
+      "timestamp_ms": 1767286517000,
+      "type": "end_turn"
+    },
+    {
+      "seq": 66,
+      "turn": 23,
+      "actor": "white",
+      "timestamp_ms": 1767286518800,
+      "type": "roll_dice",
+      "die1": 4,
+      "die2": 5,
+      "total": 9
+    },
+    {
+      "seq": 67,
+      "turn": 23,
+      "actor": "white",
+      "timestamp_ms": 1767286520600,
+      "type": "build_city",
+      "vertex_id": 13
+    },
+    {
+      "seq": 68,
+      "turn": 23,
+      "actor": "white",
+      "timestamp_ms": 1767286522400,
+      "type": "build_road",
+      "edge_id": 2,
+      "free": false
+    },
+    {
+      "seq": 69,
+      "turn": 23,
+      "actor": "white",
+      "timestamp_ms": 1767286524200,
+      "type": "end_turn"
+    },
+    {
+      "seq": 70,
+      "turn": 24,
+      "actor": "red",
+      "timestamp_ms": 1767286526000,
+      "type": "roll_dice",
+      "die1": 4,
+      "die2": 6,
+      "total": 10
+    },
+    {
+      "seq": 71,
+      "turn": 24,
+      "actor": "red",
+      "timestamp_ms": 1767286527800,
+      "type": "build_road",
+      "edge_id": 31,
+      "free": false
+    },
+    {
+      "seq": 72,
+      "turn": 24,
+      "actor": "red",
+      "timestamp_ms": 1767286529600,
+      "type": "end_turn"
+    },
+    {
+      "seq": 73,
+      "turn": 25,
+      "actor": "blue",
+      "timestamp_ms": 1767286531400,
+      "type": "roll_dice",
+      "die1": 4,
+      "die2": 6,
+      "total": 10
+    },
+    {
+      "seq": 74,
+      "turn": 25,
+      "actor": "blue",
+      "timestamp_ms": 1767286533200,
+      "type": "build_city",
+      "vertex_id": 12
+    },
+    {
+      "seq": 75,
+      "turn": 25,
+      "actor": "blue",
+      "timestamp_ms": 1767286535000,
+      "type": "maritime_trade",
+      "give_resource": "sheep",
+      "give_count": 4,
+      "receive_resource": "ore",
+      "receive_count": 1
+    },
+    {
+      "seq": 76,
+      "turn": 25,
+      "actor": "blue",
+      "timestamp_ms": 1767286536800,
+      "type": "end_turn"
+    },
+    {
+      "seq": 77,
+      "turn": 26,
+      "actor": "orange",
+      "timestamp_ms": 1767286538600,
+      "type": "roll_dice",
+      "die1": 2,
+      "die2": 3,
+      "total": 5
+    },
+    {
+      "seq": 78,
+      "turn": 26,
+      "actor": "orange",
+      "timestamp_ms": 1767286540400,
+      "type": "end_turn"
+    },
+    {
+      "seq": 79,
+      "turn": 27,
+      "actor": "white",
+      "timestamp_ms": 1767286542200,
+      "type": "roll_dice",
+      "die1": 1,
+      "die2": 1,
+      "total": 2
+    },
+    {
+      "seq": 80,
+      "turn": 27,
+      "actor": "white",
+      "timestamp_ms": 1767286544000,
+      "type": "maritime_trade",
+      "give_resource": "wood",
+      "give_count": 4,
+      "receive_resource": "ore",
+      "receive_count": 1
+    },
+    {
+      "seq": 81,
+      "turn": 27,
+      "actor": "white",
+      "timestamp_ms": 1767286545800,
+      "type": "end_turn"
+    },
+    {
+      "seq": 82,
+      "turn": 28,
+      "actor": "red",
+      "timestamp_ms": 1767286547600,
+      "type": "roll_dice",
+      "die1": 2,
+      "die2": 4,
+      "total": 6
+    },
+    {
+      "seq": 83,
+      "turn": 28,
+      "actor": "red",
+      "timestamp_ms": 1767286549400,
+      "type": "build_settlement",
+      "vertex_id": 20
+    },
+    {
+      "seq": 84,
+      "turn": 28,
+      "actor": "red",
+      "timestamp_ms": 1767286551200,
+      "type": "maritime_trade",
+      "give_resource": "ore",
+      "give_count": 2,
+      "receive_resource": "wheat",
+      "receive_count": 1
+    },
+    {
+      "seq": 85,
+      "turn": 28,
+      "actor": "red",
+      "timestamp_ms": 1767286553000,
+      "type": "end_turn"
+    },
+    {
+      "seq": 86,
+      "turn": 29,
+      "actor": "blue",
+      "timestamp_ms": 1767286554800,
+      "type": "roll_dice",
+      "die1": 3,
+      "die2": 5,
+      "total": 8
+    },
+    {
+      "seq": 87,
+      "turn": 29,
+      "actor": "blue",
+      "timestamp_ms": 1767286556600,
+      "type": "build_city",
+      "vertex_id": 22
+    },
+    {
+      "seq": 88,
+      "turn": 29,
+      "actor": "blue",
+      "timestamp_ms": 1767286558400,
+      "type": "end_turn"
+    },
+    {
+      "seq": 89,
+      "turn": 30,
+      "actor": "orange",
+      "timestamp_ms": 1767286560200,
+      "type": "roll_dice",
+      "die1": 5,
+      "die2": 6,
+      "total": 11
+    },
+    {
+      "seq": 90,
+      "turn": 30,
+      "actor": "orange",
+      "timestamp_ms": 1767286562000,
+      "type": "end_turn"
+    },
+    {
+      "seq": 91,
+      "turn": 31,
+      "actor": "white",
+      "timestamp_ms": 1767286563800,
+      "type": "roll_dice",
+      "die1": 4,
+      "die2": 5,
+      "total": 9
+    },
+    {
+      "seq": 92,
+      "turn": 31,
+      "actor": "white",
+      "timestamp_ms": 1767286565600,
+      "type": "build_city",
+      "vertex_id": 34
+    },
+    {
+      "seq": 93,
+      "turn": 31,
+      "actor": "white",
+      "timestamp_ms": 1767286567400,
+      "type": "end_turn"
+    },
+    {
+      "seq": 94,
+      "turn": 32,
+      "actor": "red",
+      "timestamp_ms": 1767286569200,
+      "type": "roll_dice",
+      "die1": 1,
+      "die2": 3,
+      "total": 4
+    },
+    {
+      "seq": 95,
+      "turn": 32,
+      "actor": "red",
+      "timestamp_ms": 1767286571000,
+      "type": "end_turn"
+    },
+    {
+      "seq": 96,
+      "turn": 33,
+      "actor": "blue",
+      "timestamp_ms": 1767286572800,
+      "type": "roll_dice",
+      "die1": 4,
+      "die2": 6,
+      "total": 10
+    },
+    {
+      "seq": 97,
+      "turn": 33,
+      "actor": "blue",
+      "timestamp_ms": 1767286574600,
+      "type": "maritime_trade",
+      "give_resource": "sheep",
+      "give_count": 4,
+      "receive_resource": "ore",
+      "receive_count": 1
+    },
+    {
+      "seq": 98,
+      "turn": 33,
+      "actor": "blue",
+      "timestamp_ms": 1767286576400,
+      "type": "maritime_trade",
+      "give_resource": "wheat",
+      "give_count": 4,
+      "receive_resource": "ore",
+      "receive_count": 1
+    },
+    {
+      "seq": 99,
+      "turn": 33,
+      "actor": "blue",
+      "timestamp_ms": 1767286578200,
+      "type": "end_turn"
+    },
+    {
+      "seq": 100,
+      "turn": 34,
+      "actor": "orange",
+      "timestamp_ms": 1767286580000,
+      "type": "roll_dice",
+      "die1": 2,
+      "die2": 4,
+      "total": 6
+    },
+    {
+      "seq": 101,
+      "turn": 34,
+      "actor": "orange",
+      "timestamp_ms": 1767286581800,
+      "type": "maritime_trade",
+      "give_resource": "brick",
+      "give_count": 4,
+      "receive_resource": "wood",
+      "receive_count": 1
+    },
+    {
+      "seq": 102,
+      "turn": 34,
+      "actor": "orange",
+      "timestamp_ms": 1767286583600,
+      "type": "build_road",
+      "edge_id": 15,
+      "free": false
+    },
+    {
+      "seq": 103,
+      "turn": 34,
+      "actor": "orange",
+      "timestamp_ms": 1767286585400,
+      "type": "end_turn"
+    },
+    {
+      "seq": 104,
+      "turn": 35,
+      "actor": "white",
+      "timestamp_ms": 1767286587200,
+      "type": "roll_dice",
+      "die1": 2,
+      "die2": 4,
+      "total": 6
+    },
+    {
+      "seq": 105,
+      "turn": 35,
+      "actor": "white",
+      "timestamp_ms": 1767286589000,
+      "type": "build_road",
+      "edge_id": 3,
+      "free": false
+    },
+    {
+      "seq": 106,
+      "turn": 35,
+      "actor": "white",
+      "timestamp_ms": 1767286590800,
+      "type": "build_road",
+      "edge_id": 4,
+      "free": false
+    },
+    {
+      "seq": 107,
+      "turn": 35,
+      "actor": "white",
+      "timestamp_ms": 1767286592600,
+      "type": "maritime_trade",
+      "give_resource": "ore",
+      "give_count": 4,
+      "receive_resource": "wheat",
+      "receive_count": 1
+    },
+    {
+      "seq": 108,
+      "turn": 35,
+      "actor": "white",
+      "timestamp_ms": 1767286594400,
+      "type": "end_turn"
+    },
+    {
+      "seq": 109,
+      "turn": 36,
+      "actor": "red",
+      "timestamp_ms": 1767286596200,
+      "type": "roll_dice",
+      "die1": 1,
+      "die2": 3,
+      "total": 4
+    },
+    {
+      "seq": 110,
+      "turn": 36,
+      "actor": "red",
+      "timestamp_ms": 1767286598000,
+      "type": "build_road",
+      "edge_id": 22,
+      "free": false
+    },
+    {
+      "seq": 111,
+      "turn": 36,
+      "actor": "red",
+      "timestamp_ms": 1767286599800,
+      "type": "build_road",
+      "edge_id": 17,
+      "free": false
+    },
+    {
+      "seq": 112,
+      "turn": 36,
+      "actor": "red",
+      "timestamp_ms": 1767286601600,
+      "type": "maritime_trade",
+      "give_resource": "wood",
+      "give_count": 4,
+      "receive_resource": "ore",
+      "receive_count": 1
+    },
+    {
+      "seq": 113,
+      "turn": 36,
+      "actor": "red",
+      "timestamp_ms": 1767286603400,
+      "type": "end_turn"
+    },
+    {
+      "seq": 114,
+      "turn": 37,
+      "actor": "blue",
+      "timestamp_ms": 1767286605200,
+      "type": "roll_dice",
+      "die1": 4,
+      "die2": 6,
+      "total": 10
+    },
+    {
+      "seq": 115,
+      "turn": 37,
+      "actor": "blue",
+      "timestamp_ms": 1767286607000,
+      "type": "maritime_trade",
+      "give_resource": "sheep",
+      "give_count": 4,
+      "receive_resource": "wheat",
+      "receive_count": 1
+    },
+    {
+      "seq": 116,
+      "turn": 37,
+      "actor": "blue",
+      "timestamp_ms": 1767286608800,
+      "type": "maritime_trade",
+      "give_resource": "ore",
+      "give_count": 4,
+      "receive_resource": "wheat",
+      "receive_count": 1
+    },
+    {
+      "seq": 117,
+      "turn": 37,
+      "actor": "blue",
+      "timestamp_ms": 1767286610600,
+      "type": "end_turn"
+    },
+    {
+      "seq": 118,
+      "turn": 38,
+      "actor": "orange",
+      "timestamp_ms": 1767286612400,
+      "type": "roll_dice",
+      "die1": 4,
+      "die2": 5,
+      "total": 9
+    },
+    {
+      "seq": 119,
+      "turn": 38,
+      "actor": "orange",
+      "timestamp_ms": 1767286614200,
+      "type": "end_turn"
+    },
+    {
+      "seq": 120,
+      "turn": 39,
+      "actor": "white",
+      "timestamp_ms": 1767286616000,
+      "type": "roll_dice",
+      "die1": 2,
+      "die2": 4,
+      "total": 6
+    },
+    {
+      "seq": 121,
+      "turn": 39,
+      "actor": "white",
+      "timestamp_ms": 1767286617800,
+      "type": "build_settlement",
+      "vertex_id": 5
+    },
+    {
+      "seq": 122,
+      "turn": 39,
+      "actor": "white",
+      "timestamp_ms": 1767286619600,
+      "type": "build_settlement",
+      "vertex_id": 3
+    },
+    {
+      "seq": 123,
+      "turn": 39,
+      "actor": "white",
+      "timestamp_ms": 1767286621400,
+      "type": "maritime_trade",
+      "give_resource": "wood",
+      "give_count": 2,
+      "receive_resource": "wheat",
+      "receive_count": 1
+    },
+    {
+      "seq": 124,
+      "turn": 39,
+      "actor": "white",
+      "timestamp_ms": 1767286623200,
+      "type": "end_turn"
+    },
+    {
+      "seq": 125,
+      "turn": 40,
+      "actor": "red",
+      "timestamp_ms": 1767286625000,
+      "type": "roll_dice",
+      "die1": 1,
+      "die2": 3,
+      "total": 4
+    },
+    {
+      "seq": 126,
+      "turn": 40,
+      "actor": "red",
+      "timestamp_ms": 1767286626800,
+      "type": "build_settlement",
+      "vertex_id": 10
+    },
+    {
+      "seq": 127,
+      "turn": 40,
+      "actor": "red",
+      "timestamp_ms": 1767286628600,
+      "type": "end_turn"
+    },
+    {
+      "seq": 128,
+      "turn": 41,
+      "actor": "blue",
+      "timestamp_ms": 1767286630400,
+      "type": "roll_dice",
+      "die1": 4,
+      "die2": 5,
+      "total": 9
+    },
+    {
+      "seq": 129,
+      "turn": 41,
+      "actor": "blue",
+      "timestamp_ms": 1767286632200,
+      "type": "maritime_trade",
+      "give_resource": "wheat",
+      "give_count": 4,
+      "receive_resource": "brick",
+      "receive_count": 1
+    },
+    {
+      "seq": 130,
+      "turn": 41,
+      "actor": "blue",
+      "timestamp_ms": 1767286634000,
+      "type": "maritime_trade",
+      "give_resource": "ore",
+      "give_count": 4,
+      "receive_resource": "brick",
+      "receive_count": 1
+    },
+    {
+      "seq": 131,
+      "turn": 41,
+      "actor": "blue",
+      "timestamp_ms": 1767286635800,
+      "type": "end_turn"
+    },
+    {
+      "seq": 132,
+      "turn": 42,
+      "actor": "orange",
+      "timestamp_ms": 1767286637600,
+      "type": "roll_dice",
+      "die1": 3,
+      "die2": 5,
+      "total": 8
+    },
+    {
+      "seq": 133,
+      "turn": 42,
+      "actor": "orange",
+      "timestamp_ms": 1767286639400,
+      "type": "maritime_trade",
+      "give_resource": "brick",
+      "give_count": 4,
+      "receive_resource": "wood",
+      "receive_count": 1
+    },
+    {
+      "seq": 134,
+      "turn": 42,
+      "actor": "orange",
+      "timestamp_ms": 1767286641200,
+      "type": "end_turn"
+    },
+    {
+      "seq": 135,
+      "turn": 43,
+      "actor": "white",
+      "timestamp_ms": 1767286643000,
+      "type": "roll_dice",
+      "die1": 1,
+      "die2": 3,
+      "total": 4
+    },
+    {
+      "seq": 136,
+      "turn": 43,
+      "actor": "white",
+      "timestamp_ms": 1767286644800,
+      "type": "build_city",
+      "vertex_id": 4
+    },
+    {
+      "seq": 137,
+      "turn": 43,
+      "actor": "white",
+      "timestamp_ms": 1767286646600,
+      "type": "chat_message",
+      "text": "gg! good ports and fast cities"
+    },
+    {
+      "seq": 138,
+      "turn": 43,
+      "actor": "white",
+      "timestamp_ms": 1767286648400,
+      "type": "game_over",
+      "winner": "white",
+      "final_vp": {
+        "red": 4,
+        "blue": 4,
+        "orange": 2,
+        "white": 10
+      }
+    }
+  ]
+}
