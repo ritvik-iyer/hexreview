@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "CatanReview — Passive Match Recorder",
+  "version": "0.1.0",
+  "description": "Strictly read-only post-game recorder for 4-player Colonist.io matches. Zero in-game overlays, hints, or automation.",
+  "permissions": ["storage", "tabs"],
+  "host_permissions": [
+    "https://colonist.io/*",
+    "http://localhost:8000/*",
+    "http://127.0.0.1:8000/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://colonist.io/*"],
+      "js": ["ws_hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://colonist.io/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "CatanReview Recorder"
+  }
+}
