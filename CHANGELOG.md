@@ -6,6 +6,7 @@ All notable changes to **HexReview** (formerly CatanReview; backend, web app, an
 
 ### Changed
 - Rewrote the README, extension README, CONTRIBUTING, SECURITY, and issue/PR templates to be shorter and plainer, and to say clearly that this is a Catan review tool.
+- Added [docs/engine.md](docs/engine.md) explaining the simulator, belief tracking, CRN rollouts, analytical model, metrics, limitations, and references, linked from the README.
 - Fixed the issue templates, which were missing front matter and didn't show up as templates on GitHub.
 - Updated the web page and extension descriptions to mention Catan.
 

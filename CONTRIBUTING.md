@@ -35,7 +35,7 @@ Colonist.io tab
   → web/               React + Vite review app
 ```
 
-The Python package and database are still named `catan_review` from before the rename. That's on purpose, so existing installs keep working.
+The Python package and database are still named `catan_review` from before the rename. That's on purpose, so existing installs keep working. For details on how the simulator, belief tracking, and rollouts work, see [docs/engine.md](docs/engine.md).
 
 ## Before you open a PR
 

@@ -39,10 +39,16 @@ To use OpenAI, Anthropic, or Gemini instead, copy `.env.example` to `.env` and s
 
 ![Coach answering a question about a turn, with board references highlighted](docs/screenshots/coach_and_tooltip.png)
 
+## How the engine works
+
+HexReview uses a custom pure-Python 4-player Catan simulator rather than a neural network or deep tree search. It tracks opponent hands strictly from public information, runs short Monte Carlo rollouts with shared dice seeds (Common Random Numbers) to compare moves, and finishes with an analytical turns-to-win model so a full game grades in a couple of seconds locally.
+
+See [docs/engine.md](docs/engine.md) for the full breakdown, formulas, limitations, and references.
+
 ## Things to know
 
 - **Only 4-player base Catan** is supported for now.
-- **The simulator doesn't model player-to-player trading.** It only trades with the bank and ports, so setups that depend on trading (heavy ore/wheat, for example) can look a little worse than they really are. The coach knows this and will point it out.
+- **No player-to-player trading in rollouts.** The simulator only trades with the bank and ports, so trade-heavy setups (like ore/wheat without a port) can look a little worse than they really are. The coach knows this and will point it out.
 - **Colonist.io changes its internals from time to time.** If recordings stop working after an update, open an issue with the protocol change template.
 - Press `?` in the app to see keyboard shortcuts.
 
