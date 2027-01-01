@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CatanReview — Passive Match Recorder",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Strictly read-only post-game recorder for 4-player Colonist.io matches. Zero in-game overlays, hints, or automation.",
   "permissions": ["storage", "unlimitedStorage", "tabs"],
   "host_permissions": [

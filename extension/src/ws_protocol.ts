@@ -4,6 +4,7 @@
  */
 
 export interface ColonistFrameInfo {
+  frameType?: string | number;
   isFullSnapshot: boolean;
   isDiff: boolean;
   isMeta: boolean;
@@ -60,20 +61,37 @@ export function inspectColonistFrame(decoded: unknown): ColonistFrameInfo {
   if (!msg) return empty;
 
   const data = asRecord(msg.data) ?? msg;
-  const frameType = typeof data.type === "number" ? data.type : Number(data.type);
+  const rawType = data.type;
+  const frameType: number | undefined =
+    typeof rawType === "number"
+      ? rawType
+      : typeof rawType === "string" && rawType.trim() !== "" && !Number.isNaN(Number(rawType))
+        ? Number(rawType)
+        : undefined;
   const payload = asRecord(data.payload) ?? data;
 
   const isMeta = frameType === 1;
-  const databaseGameId =
+  const rawId =
     payload.databaseGameId !== undefined && payload.databaseGameId !== null
-      ? String(payload.databaseGameId)
-      : undefined;
+      ? String(payload.databaseGameId).trim()
+      : "";
+  const databaseGameId = rawId !== "" && rawId !== "0" ? rawId : undefined;
 
-  const gameState = asRecord(payload.gameState);
-  const isFullSnapshot = frameType === 4 && gameState !== null;
+  const gameState = asRecord(payload.gameState) ?? asRecord(data.gameState);
+  const gameStateMap = asRecord(gameState?.mapState);
+  const isFullSnapshot =
+    (frameType === 4 && gameState !== null) ||
+    (gameState !== null && gameStateMap?.tileHexStates !== undefined);
 
-  const diff = asRecord(payload.diff);
-  const isDiff = frameType === 91 && diff !== null;
+  const diff = asRecord(payload.diff) ?? asRecord(data.diff);
+  const isDiff =
+    (frameType === 91 && diff !== null) ||
+    (diff !== null &&
+      (diff.currentState !== undefined ||
+        diff.mapState !== undefined ||
+        diff.gameLogState !== undefined ||
+        diff.diceState !== undefined ||
+        diff.playerStates !== undefined));
 
   const hasPlayerUsers =
     Array.isArray(payload.playerUserStates) ||
@@ -81,7 +99,7 @@ export function inspectColonistFrame(decoded: unknown): ColonistFrameInfo {
     Boolean(gameState && (Array.isArray(gameState.playerUserStates) || asRecord(gameState.playerUserStates))) ||
     Boolean(diff && (Array.isArray(diff.playerUserStates) || asRecord(diff.playerUserStates)));
 
-  let isGameOver = false;
+  let isGameOver = frameType === 43;
   let hasDiceRoll = false;
   let hasBoardChange = false;
   let boardFingerprint: string | undefined;
@@ -89,12 +107,12 @@ export function inspectColonistFrame(decoded: unknown): ColonistFrameInfo {
   if (isFullSnapshot && gameState) {
     boardFingerprint = computeBoardFingerprint(gameState);
     const curr = asRecord(gameState.currentState);
-    isGameOver = curr?.turnState === 3 || Boolean(gameState.endGameState);
+    isGameOver = isGameOver || curr?.turnState === 3 || Boolean(gameState.endGameState);
   }
 
   if (isDiff && diff) {
     const curr = asRecord(diff.currentState);
-    isGameOver = curr?.turnState === 3 || Boolean(diff.endGameState);
+    isGameOver = isGameOver || curr?.turnState === 3 || Boolean(diff.endGameState);
 
     const dice = asRecord(diff.diceState);
     const logState = asRecord(diff.gameLogState);
@@ -117,6 +135,7 @@ export function inspectColonistFrame(decoded: unknown): ColonistFrameInfo {
   }
 
   return {
+    ...(frameType !== undefined ? { frameType } : {}),
     isFullSnapshot,
     isDiff,
     isMeta,

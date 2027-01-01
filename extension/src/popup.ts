@@ -1,3 +1,16 @@
+interface CaptureDiagnostics {
+  hookVersion?: string;
+  hookReady: boolean;
+  socketsOpened: string[];
+  rawWsFrames: number;
+  decodedWsFrames: number;
+  decodeErrors: number;
+  lastDecodeError?: string;
+  frameTypesSeen: Record<string, number>;
+  snapshotCount: number;
+  diffCount: number;
+}
+
 interface StoredMatchRecord {
   metadata?: {
     gameId: string;
@@ -8,6 +21,7 @@ interface StoredMatchRecord {
     account?: string;
     youPlayerName?: string;
     hasSnapshot?: boolean;
+    diagnostics?: CaptureDiagnostics;
     syncStatus?: "pending" | "synced" | "offline" | "error";
     syncedMatchId?: string;
     syncedAt?: string;
@@ -16,15 +30,97 @@ interface StoredMatchRecord {
   dom_logs?: unknown[];
 }
 
+interface PingStatusResponse {
+  ok: boolean;
+  hookReady: boolean;
+  hookVersion: string | null;
+  socketsOpened: string[];
+  rawWsFrames: number;
+  decodedWsFrames: number;
+  decodeErrors: number;
+  lastDecodeError: string | null;
+  hasSnapshot: boolean;
+}
+
 const listEl = document.getElementById("matches-list") as HTMLDivElement;
 const statusEl = document.getElementById("status-msg") as HTMLParagraphElement;
 const clearBtn = document.getElementById("clear-all-btn") as HTMLButtonElement;
 const accountInput = document.getElementById("active-account-input") as HTMLInputElement;
 const autoSyncToggle = document.getElementById("auto-sync-toggle") as HTMLInputElement;
+const liveBanner = document.getElementById("live-tab-banner") as HTMLDivElement;
+const liveText = document.getElementById("live-tab-text") as HTMLSpanElement;
+const refreshTabBtn = document.getElementById("refresh-tab-btn") as HTMLButtonElement;
+
+let activeTabId: number | null = null;
 
 function setStatus(msg: string): void {
   statusEl.textContent = msg;
 }
+
+function setLiveBanner(kind: "idle" | "ok" | "warn", text: string, showRefresh: boolean): void {
+  liveBanner.className = `live-banner ${kind}`;
+  liveText.textContent = text;
+  refreshTabBtn.hidden = !showRefresh;
+}
+
+function checkActiveTabStatus(): void {
+  if (!chrome.tabs?.query) {
+    setLiveBanner("idle", "Open colonist.io to record matches automatically.", false);
+    return;
+  }
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    const tab = tabs?.[0];
+    const url = tab?.url ?? "";
+    const tabId = tab?.id ?? null;
+    activeTabId = tabId;
+
+    if (!tabId || !url.includes("colonist.io")) {
+      setLiveBanner("idle", "Open colonist.io to record matches automatically.", false);
+      return;
+    }
+
+    chrome.tabs.sendMessage(tabId, { type: "PING_RECORDER_STATUS" }, (resp: PingStatusResponse | undefined) => {
+      if (chrome.runtime.lastError || !resp?.ok) {
+        setLiveBanner(
+          "warn",
+          "Recorder not attached to this tab yet — refresh colonist.io before starting a game.",
+          true
+        );
+        return;
+      }
+      if (!resp.hookReady) {
+        setLiveBanner("warn", "WebSocket hook not detected — refresh colonist.io tab.", true);
+        return;
+      }
+      const ver = resp.hookVersion ? `v${resp.hookVersion}` : "active";
+      if (resp.hasSnapshot) {
+        setLiveBanner(
+          "ok",
+          `Hook active (${ver}) · ${resp.decodedWsFrames} WS frames · full board captured`,
+          false
+        );
+      } else if (resp.socketsOpened.length > 0) {
+        const errPart = resp.decodeErrors > 0 ? ` · ${resp.decodeErrors} errors` : "";
+        setLiveBanner(
+          "ok",
+          `Hook active (${ver}) · ${resp.socketsOpened.length} socket · ${resp.decodedWsFrames} frames${errPart}`,
+          false
+        );
+      } else {
+        setLiveBanner("ok", `Hook active (${ver}) · ready for game socket`, false);
+      }
+    });
+  });
+}
+
+refreshTabBtn.addEventListener("click", () => {
+  if (activeTabId !== null && chrome.tabs?.reload) {
+    chrome.tabs.reload(activeTabId, {}, () => {
+      setLiveBanner("idle", "Refreshing colonist.io...", false);
+      window.setTimeout(checkActiveTabStatus, 1800);
+    });
+  }
+});
 
 function downloadJson(filename: string, data: unknown): void {
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
@@ -147,6 +243,17 @@ function renderMatches(): void {
         .filter(Boolean)
         .join(" · ");
 
+      card.append(head, info);
+
+      if (meta?.hasSnapshot === false && meta?.diagnostics) {
+        const d = meta.diagnostics;
+        const diag = document.createElement("div");
+        diag.className = "match-diag";
+        const errSuffix = d.lastDecodeError ? ` · ${d.lastDecodeError.slice(0, 48)}` : "";
+        diag.textContent = `Diagnostics: hook=${d.hookReady ? "ok" : "missing"}, sockets=${d.socketsOpened.length}, ws=${d.rawWsFrames}, errors=${d.decodeErrors}${errSuffix}`;
+        card.appendChild(diag);
+      }
+
       const actions = document.createElement("div");
       actions.className = "match-actions";
 
@@ -193,7 +300,7 @@ function renderMatches(): void {
       });
 
       actions.append(primaryBtn, ...(isSynced ? [resyncBtn] : []), exportBtn);
-      card.append(head, info, actions);
+      card.appendChild(actions);
       listEl.appendChild(card);
     }
   });
@@ -210,4 +317,5 @@ clearBtn.addEventListener("click", () => {
   });
 });
 
+checkActiveTabStatus();
 renderMatches();

@@ -13,6 +13,19 @@ export interface DomPlayerHint {
   name: string;
 }
 
+export interface CaptureDiagnostics {
+  hookVersion?: string;
+  hookReady: boolean;
+  socketsOpened: string[];
+  rawWsFrames: number;
+  decodedWsFrames: number;
+  decodeErrors: number;
+  lastDecodeError?: string;
+  frameTypesSeen: Record<string, number>;
+  snapshotCount: number;
+  diffCount: number;
+}
+
 export interface RecordedMatch {
   format: "colonist_raw";
   metadata: {
@@ -27,6 +40,7 @@ export interface RecordedMatch {
     hasSnapshot?: boolean;
     gameplayEvents?: number;
     domPlayers?: DomPlayerHint[];
+    diagnostics?: CaptureDiagnostics;
     syncStatus?: "pending" | "synced" | "offline" | "error";
     syncedMatchId?: string;
     syncedAt?: string;
@@ -39,12 +53,28 @@ const WS_SOURCE = "colonist-review-ws";
 const CONTENT_READY_SOURCE = "colonist-review-content-ready";
 const MAX_STORED_MATCHES = 20;
 const MAX_RECENT_META_FRAMES = 15;
+const MAX_PRE_SNAPSHOT_FRAMES = 60;
+const MAX_MATCH_WS_FRAMES = 6000;
+const MAX_OPENED_SOCKETS = 20;
 
 const deduper = new LogDeduplicator();
 const seenFrameSeqs = new Set<number>();
 const recentMetaFrames: Array<{ direction: string; timestamp_ms: number; payload: unknown }> = [];
+const preSnapshotFrames: Array<{ direction: string; timestamp_ms: number; payload: unknown }> = [];
 
-let gameId = extractGameIdFromUrl(window.location.href);
+let liveHookReady = false;
+let liveHookVersion: string | undefined;
+const liveSocketsOpened: string[] = [];
+let liveRawWsFrames = 0;
+let liveDecodedWsFrames = 0;
+let liveDecodeErrors = 0;
+let liveLastDecodeError: string | undefined;
+const liveFrameTypesSeen: Record<string, number> = {};
+let liveSnapshotCount = 0;
+let liveDiffCount = 0;
+let lastGeneratedGameId = "";
+
+let gameId = makeSessionGameId(window.location.href);
 let turnCounter = 0;
 let flushTimer: number | null = null;
 let cachedActiveAccount = "";
@@ -53,6 +83,64 @@ let lastDatabaseGameId: string | undefined;
 let chatObserverAttached = false;
 let autoSyncTriggeredForKey = "";
 let recording: RecordedMatch = createEmptyMatch(gameId);
+
+function makeSessionGameId(url: string, dbId?: string): string {
+  if (dbId && dbId !== "0") {
+    return dbId;
+  }
+  const urlId = extractGameIdFromUrl(url);
+  if (!urlId.startsWith("game-")) {
+    return urlId;
+  }
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const base =
+    `game-${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}` +
+    `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  if (base === lastGeneratedGameId) {
+    const suffix = Math.random().toString(36).slice(2, 5);
+    const unique = `${base}-${suffix}`;
+    lastGeneratedGameId = unique;
+    return unique;
+  }
+  lastGeneratedGameId = base;
+  return base;
+}
+
+function recordSocketUrl(url: unknown): void {
+  if (typeof url !== "string" || !url) return;
+  if (liveSocketsOpened.includes(url)) return;
+  if (liveSocketsOpened.length >= MAX_OPENED_SOCKETS) {
+    liveSocketsOpened.shift();
+  }
+  liveSocketsOpened.push(url);
+}
+
+function snapshotDiagnostics(): CaptureDiagnostics {
+  return {
+    ...(liveHookVersion ? { hookVersion: liveHookVersion } : {}),
+    hookReady: liveHookReady,
+    socketsOpened: [...liveSocketsOpened],
+    rawWsFrames: liveRawWsFrames,
+    decodedWsFrames: liveDecodedWsFrames,
+    decodeErrors: liveDecodeErrors,
+    ...(liveLastDecodeError ? { lastDecodeError: liveLastDecodeError } : {}),
+    frameTypesSeen: { ...liveFrameTypesSeen },
+    snapshotCount: liveSnapshotCount,
+    diffCount: liveDiffCount,
+  };
+}
+
+function sendContentReady(): void {
+  try {
+    window.postMessage(
+      { source: CONTENT_READY_SOURCE },
+      window.location.origin && window.location.origin !== "null" ? window.location.origin : "*"
+    );
+  } catch {
+    // Ignore postMessage errors on restricted frames
+  }
+}
 
 chrome.storage.local.get(["activeAccount"], (res) => {
   if (typeof res.activeAccount === "string") {
@@ -65,6 +153,29 @@ chrome.storage.onChanged.addListener((changes, area) => {
     const val = changes.activeAccount.newValue;
     cachedActiveAccount = typeof val === "string" ? val.trim() : "";
   }
+});
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "PING_RECORDER_STATUS") {
+    sendResponse({
+      ok: true,
+      hookReady: liveHookReady,
+      hookVersion: liveHookVersion ?? null,
+      socketsOpened: [...liveSocketsOpened],
+      rawWsFrames: liveRawWsFrames,
+      decodedWsFrames: liveDecodedWsFrames,
+      decodeErrors: liveDecodeErrors,
+      lastDecodeError: liveLastDecodeError ?? null,
+      frameTypesSeen: { ...liveFrameTypesSeen },
+      hasSnapshot: Boolean(recording.metadata.hasSnapshot),
+      gameplayEvents: recording.metadata.gameplayEvents ?? 0,
+      storedFrames: recording.ws_frames.length,
+      gameId: recording.metadata.gameId,
+      url: window.location.href,
+    });
+    return false;
+  }
+  return false;
 });
 
 function detectVisibleUsername(): string | undefined {
@@ -121,6 +232,7 @@ function createEmptyMatch(id: string): RecordedMatch {
       status: "recording",
       hasSnapshot: false,
       gameplayEvents: 0,
+      diagnostics: snapshotDiagnostics(),
       syncStatus: "pending",
       ...(acct ? { account: acct, youPlayerName: acct } : {}),
     },
@@ -139,6 +251,7 @@ function persistRecording(): string {
   if (domPlayers.length > 0) {
     recording.metadata.domPlayers = domPlayers;
   }
+  recording.metadata.diagnostics = snapshotDiagnostics();
   recording.metadata.eventCount = recording.ws_frames.length + recording.dom_logs.length;
   const key = `match:${recording.metadata.gameId}`;
   chrome.storage.local.set({ [key]: recording }, () => {
@@ -174,7 +287,8 @@ function flushNow(): string {
 function maybeTriggerAutoSync(): void {
   const key = flushNow();
   const hasUsefulData =
-    Boolean(recording.metadata.hasSnapshot) || (recording.metadata.gameplayEvents ?? 0) > 0;
+    Boolean(recording.metadata.hasSnapshot) &&
+    ((recording.metadata.gameplayEvents ?? 0) >= 3 || recording.ws_frames.length >= 10);
   if (
     recording.metadata.status === "completed" &&
     hasUsefulData &&
@@ -201,27 +315,62 @@ function pruneOldMatches(): void {
 }
 
 function checkGameSwitch(): void {
-  const currentId = extractGameIdFromUrl(window.location.href);
-  if (currentId !== gameId) {
-    gameId = currentId;
+  const urlId = extractGameIdFromUrl(window.location.href);
+  if (!urlId.startsWith("game-") && urlId !== gameId) {
+    gameId = urlId;
     if (!recording.metadata.hasSnapshot && recording.metadata.eventCount === 0) {
-      recording.metadata.gameId = currentId;
-      recording.metadata.title = `Colonist Match ${currentId}`;
+      recording.metadata.gameId = urlId;
+      recording.metadata.title = `Colonist Match ${urlId}`;
       recording.metadata.url = window.location.href;
     } else if (recording.metadata.status === "completed") {
       turnCounter = 0;
       deduper.reset();
       currentBoardFingerprint = undefined;
       autoSyncTriggeredForKey = "";
-      recording = createEmptyMatch(currentId);
+      recording = createEmptyMatch(urlId);
     }
   }
 }
 
 window.addEventListener("hashchange", checkGameSwitch);
 
+// Attach listener BEFORE sending CONTENT_READY_SOURCE so we never miss hook_ready or early frames.
 window.addEventListener("message", (event: MessageEvent) => {
   if (event.source !== window || !event.data || event.data.source !== WS_SOURCE) {
+    return;
+  }
+
+  if (event.data.event === "hook_ready") {
+    const wasReady = liveHookReady;
+    liveHookReady = true;
+    if (typeof event.data.version === "string") {
+      liveHookVersion = event.data.version;
+    }
+    if (Array.isArray(event.data.socketsOpened)) {
+      for (const u of event.data.socketsOpened) {
+        recordSocketUrl(u);
+      }
+    }
+    // Reply once so ws_hook flushes any early replay buffer if content.js loaded after it.
+    if (!wasReady) {
+      sendContentReady();
+    }
+    return;
+  }
+
+  if (event.data.event === "socket_open") {
+    recordSocketUrl(event.data.url);
+    return;
+  }
+
+  if (event.data.event === "decode_error") {
+    liveRawWsFrames += 1;
+    liveDecodeErrors += 1;
+    const errText = typeof event.data.error === "string" ? event.data.error : "decode error";
+    const byteLen = typeof event.data.byteLength === "number" ? event.data.byteLength : 0;
+    const headHex = typeof event.data.headHex === "string" ? event.data.headHex : "";
+    liveLastDecodeError = `${errText} (${byteLen}B ${headHex})`.trim();
+    scheduleFlush();
     return;
   }
 
@@ -245,6 +394,10 @@ window.addEventListener("message", (event: MessageEvent) => {
     return;
   }
 
+  recordSocketUrl(event.data.url);
+  liveRawWsFrames += 1;
+  liveDecodedWsFrames += 1;
+
   const ts = typeof event.data.timestamp_ms === "number" ? event.data.timestamp_ms : Date.now();
   const entry = {
     direction: "in",
@@ -252,6 +405,12 @@ window.addEventListener("message", (event: MessageEvent) => {
     payload: event.data.payload,
   };
   const info = inspectColonistFrame(event.data.payload);
+  const typeKey = info.frameType !== undefined ? String(info.frameType) : "other";
+  liveFrameTypesSeen[typeKey] = (liveFrameTypesSeen[typeKey] ?? 0) + 1;
+
+  if (info.isDiff) {
+    liveDiffCount += 1;
+  }
 
   // Retain recent lobby/metadata/user frames so a subsequent type=4 snapshot has names
   if (info.databaseGameId) {
@@ -266,6 +425,7 @@ window.addEventListener("message", (event: MessageEvent) => {
 
   // Handle initial full gameState snapshot (new match vs reconnect)
   if (info.isFullSnapshot) {
+    liveSnapshotCount += 1;
     const isNewMatch =
       !recording.metadata.hasSnapshot ||
       recording.metadata.status === "completed" ||
@@ -274,9 +434,8 @@ window.addEventListener("message", (event: MessageEvent) => {
         info.boardFingerprint !== currentBoardFingerprint);
 
     if (isNewMatch) {
-      const urlId = extractGameIdFromUrl(window.location.href);
       const dbId = info.databaseGameId ?? lastDatabaseGameId;
-      const nextId = dbId && urlId.startsWith("game-") ? dbId : urlId;
+      const nextId = makeSessionGameId(window.location.href, dbId);
       gameId = nextId;
       turnCounter = 0;
       deduper.reset();
@@ -288,8 +447,11 @@ window.addEventListener("message", (event: MessageEvent) => {
       for (const mf of recentMetaFrames) {
         recording.ws_frames.push(mf);
       }
+      preSnapshotFrames.length = 0;
     }
-    recording.ws_frames.push(entry);
+    if (recording.ws_frames.length < MAX_MATCH_WS_FRAMES) {
+      recording.ws_frames.push(entry);
+    }
     flushNow();
     return;
   }
@@ -306,9 +468,29 @@ window.addEventListener("message", (event: MessageEvent) => {
     gameId = info.databaseGameId;
   }
 
-  // Store frame if we have a snapshot, are inside a live diff, or captured lobby/user metadata
-  if (recording.metadata.hasSnapshot || info.isDiff || info.isMeta || info.hasPlayerUsers) {
+  // Store frames generously: before snapshot keep up to MAX_PRE_SNAPSHOT_FRAMES for diagnostics;
+  // after snapshot store all non-noise WS frames up to MAX_MATCH_WS_FRAMES.
+  if (recording.metadata.hasSnapshot) {
+    if (recording.ws_frames.length < MAX_MATCH_WS_FRAMES) {
+      recording.ws_frames.push(entry);
+    }
+    if (info.isGameOver && (recording.metadata.gameplayEvents ?? 0) >= 3) {
+      recording.metadata.status = "completed";
+      maybeTriggerAutoSync();
+      return;
+    }
+    scheduleFlush();
+    return;
+  }
+
+  if (preSnapshotFrames.length < MAX_PRE_SNAPSHOT_FRAMES) {
+    preSnapshotFrames.push(entry);
     recording.ws_frames.push(entry);
+    scheduleFlush();
+  } else if (info.isDiff || info.isMeta || info.hasPlayerUsers) {
+    if (recording.ws_frames.length < MAX_MATCH_WS_FRAMES) {
+      recording.ws_frames.push(entry);
+    }
     if (info.isGameOver && (recording.metadata.gameplayEvents ?? 0) >= 3) {
       recording.metadata.status = "completed";
       maybeTriggerAutoSync();
@@ -318,12 +500,38 @@ window.addEventListener("message", (event: MessageEvent) => {
   }
 });
 
-// Signal MAIN-world ws_hook.js immediately so any early buffered type=4 frame is replayed
-window.postMessage({ source: CONTENT_READY_SOURCE }, window.location.origin);
+// Signal MAIN-world ws_hook.js immediately and retry briefly in case content.js ran first.
+sendContentReady();
+for (const delayMs of [200, 1000, 3000]) {
+  window.setTimeout(() => {
+    if (!liveHookReady) {
+      sendContentReady();
+    }
+  }, delayMs);
+}
+
+function extractTextWithImgAlt(node: Node): string {
+  if (node.nodeType === Node.TEXT_NODE) {
+    return node.textContent ?? "";
+  }
+  if (node.nodeType !== Node.ELEMENT_NODE) {
+    return "";
+  }
+  const el = node as Element;
+  if (el.tagName === "IMG") {
+    const alt = el.getAttribute("alt")?.trim();
+    return alt ? ` ${alt} ` : " ";
+  }
+  let out = "";
+  for (const child of el.childNodes) {
+    out += extractTextWithImgAlt(child);
+  }
+  return out;
+}
 
 function scanLogNode(el: Element): void {
   const dataIndex = el.getAttribute("data-index") ?? "";
-  const text = (el.textContent ?? "").trim();
+  const text = extractTextWithImgAlt(el).replace(/\s+/g, " ").trim();
   if (!text || text.length > 500) return;
 
   if (!deduper.accept({ dataIndex, text, timestamp_ms: Date.now() })) {

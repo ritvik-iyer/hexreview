@@ -275,7 +275,11 @@ def _is_live_colonist_ws(ws_frames: list[dict[str, Any]]) -> bool:
     ft = COLONIST_SCHEMA_MAP["frame_types"]
     for frame in ws_frames:
         _, data_type, inner_payload, _ = _unwrap_ws_frame(frame)
-        if data_type == ft["full_state"] and isinstance(inner_payload.get("gameState"), dict):
+        gs = inner_payload.get("gameState")
+        if isinstance(gs, dict) and (
+            data_type == ft["full_state"]
+            or isinstance((gs.get("mapState") or {}).get("tileHexStates"), dict)
+        ):
             return True
         if data_type == ft["diff"] and isinstance(inner_payload.get("diff"), dict):
             return True
@@ -288,12 +292,22 @@ def _build_live_board_and_maps(
 ) -> tuple[BoardSpec, dict[str, int], dict[str, int], dict[str, int]]:
     """Map Colonist axial hex/corner/edge/port states bijectively onto canonical BoardGraph IDs."""
     tile_hex_states = map_state.get("tileHexStates") or {}
-    if len(tile_hex_states) != 19:
+    terrain_map = COLONIST_SCHEMA_MAP["tile_type_to_terrain"]
+    land_tiles: list[tuple[Any, dict[str, Any]]] = []
+    for col_key, tile in tile_hex_states.items():
+        if not isinstance(tile, dict):
+            continue
+        raw_terr = tile.get("type", 0)
+        terr_key = raw_terr.lower() if isinstance(raw_terr, str) else raw_terr
+        if terr_key == 8 or terr_key not in terrain_map:
+            continue
+        land_tiles.append((col_key, tile))
+    if len(land_tiles) != 19:
         spec = build_standard_board_spec()
         return (spec, {}, {}, {})
 
     sorted_hexes = sorted(
-        tile_hex_states.items(),
+        land_tiles,
         key=lambda kv: (int(kv[1].get("y", 0)), int(kv[1].get("x", 0))),
     )
     hexes: list[HexSpec] = []
@@ -721,9 +735,15 @@ def _parse_colonist_live_ws(
         _, data_type, inner_payload, _ = _unwrap_ws_frame(frame)
         if data_type == ft["meta"] and inner_payload.get("databaseGameId"):
             db_game_id = str(inner_payload["databaseGameId"])
-        if snapshot_idx is None and data_type == ft["full_state"] and isinstance(inner_payload.get("gameState"), dict):
-            snapshot_idx = idx
-            snapshot_payload = inner_payload
+        gs = inner_payload.get("gameState")
+        if isinstance(gs, dict):
+            if data_type == ft["full_state"]:
+                if snapshot_idx is None:
+                    snapshot_idx = idx
+                    snapshot_payload = inner_payload
+            elif snapshot_idx is None and isinstance((gs.get("mapState") or {}).get("tileHexStates"), dict):
+                snapshot_idx = idx
+                snapshot_payload = inner_payload
 
     raw_match_id = str(
         meta.get("match_id")

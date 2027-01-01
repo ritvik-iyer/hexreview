@@ -74,3 +74,32 @@ test("inspectColonistFrame detects snapshots, fingerprints, meta IDs, rolls, and
   });
   assert.equal(endStateObj.isGameOver, true);
 });
+
+test("inspectColonistFrame handles structural snapshots, zero databaseGameId, frameType, and type=43 game over", () => {
+  const structuralSnap = inspectColonistFrame({
+    id: "130",
+    data: {
+      type: 99,
+      payload: {
+        databaseGameId: "0",
+        gameState: {
+          mapState: {
+            tileHexStates: {
+              "0": { x: 0, y: 0, type: 0, diceNumber: 0 },
+            },
+          },
+        },
+      },
+    },
+  });
+  assert.equal(structuralSnap.frameType, 99);
+  assert.equal(structuralSnap.isFullSnapshot, true);
+  assert.equal(structuralSnap.databaseGameId, undefined);
+
+  const summaryEnd = inspectColonistFrame({
+    id: "130",
+    data: { type: "43", payload: { winners: [1] } },
+  });
+  assert.equal(summaryEnd.frameType, 43);
+  assert.equal(summaryEnd.isGameOver, true);
+});

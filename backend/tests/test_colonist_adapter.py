@@ -168,3 +168,24 @@ def test_empty_colonist_capture_emits_capture_warning():
     assert report.summary.placement_grade == "—"
     assert report.summary.solo_score == 0
     assert report.summary.social_score == 0
+
+
+def test_build_live_board_and_maps_ignores_sea_tiles():
+    live = json.loads((FIXTURES_DIR / "sample_colonist_live_msgpack.json").read_text())
+    snap_frame = next(
+        f for f in live["ws_frames"] if f["payload"].get("data", {}).get("type") == 4
+    )
+    gs = snap_frame["payload"]["data"]["payload"]["gameState"]
+    map_state = json.loads(json.dumps(gs["mapState"]))
+    # Inject surrounding sea tiles (type=8) that Colonist may include in tileHexStates
+    map_state["tileHexStates"]["900"] = {"x": 3, "y": -1, "type": 8, "diceNumber": 0}
+    map_state["tileHexStates"]["901"] = {"x": -3, "y": 1, "type": 8, "diceNumber": 0}
+
+    board, hex_map, corner_map, edge_map = _build_live_board_and_maps(
+        map_state, gs["mechanicRobberState"]
+    )
+    assert len(board.hexes) == 19
+    assert len(set(hex_map.values())) == 19
+    assert "900" not in hex_map and "901" not in hex_map
+    assert len(set(corner_map.values())) == 54
+    assert len(set(edge_map.values())) == 72
