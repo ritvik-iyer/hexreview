@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { deleteMatch, getHealth, getReview, listAccounts, listMatches, updateMatchMeta } from "./api";
-import { CoachChat } from "./components/CoachChat";
+import { CoachChat, type CoachQuestionRequest } from "./components/CoachChat";
 import { HexBoard } from "./components/HexBoard";
 import { LuckStatsPanel } from "./components/LuckStatsPanel";
 import { MatchImportModal } from "./components/MatchImportModal";
 import { MatchSidebar } from "./components/MatchSidebar";
+import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { SocialPanel } from "./components/SocialPanel";
 import { TurnInspector } from "./components/TurnInspector";
 import { WinProbChart } from "./components/WinProbChart";
@@ -12,7 +13,27 @@ import type { AccountSummary, HighlightTarget, MatchListItem, ReviewReport } fro
 import { buildBoardLookup, sameTarget } from "./utils/boardRefs";
 
 type TabId = "turn" | "social" | "coach" | "luck";
+const TAB_ORDER: TabId[] = ["turn", "social", "coach", "luck"];
 const SIDEBAR_STORAGE_KEY = "catanreview.sidebarCollapsed";
+const STEP_STORAGE_PREFIX = "catanreview.lastStep.";
+
+function readSavedStep(matchId: string): number | null {
+  try {
+    const raw = window.localStorage.getItem(STEP_STORAGE_PREFIX + matchId);
+    if (raw === null) return null;
+    const n = Number(raw);
+    return Number.isInteger(n) && n >= 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+function isTypingTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el) return false;
+  const tag = el.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
+}
 
 export default function App() {
   const [matches, setMatches] = useState<MatchListItem[]>([]);
@@ -48,6 +69,11 @@ export default function App() {
   const [inspectTarget, setInspectTarget] = useState<HighlightTarget | null>(null);
   const [pinnedTarget, setPinnedTarget] = useState<HighlightTarget | null>(null);
   const [coachStreaming, setCoachStreaming] = useState(false);
+  const [coachRequest, setCoachRequest] = useState<CoachQuestionRequest | null>(null);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const coachRequestIdRef = useRef(0);
+  const searchSeqRef = useRef(0);
+  const searchMountedRef = useRef(false);
 
   const boardLookup = useMemo(
     () => (report ? buildBoardLookup(report.geometry) : null),
@@ -91,7 +117,7 @@ export default function App() {
   );
 
   const loadMatch = useCallback(
-    async (matchId: string) => {
+    async (matchId: string, preferredStep: number | null = null) => {
       setLoading(true);
       setError(null);
       setIsPlaying(false);
@@ -102,10 +128,9 @@ export default function App() {
         const rep = await getReview(matchId);
         setReport(rep);
         setAccountDraft(rep.match_meta.pov_account);
-        setCurrentIndex(0);
-        const url = new URL(window.location.href);
-        url.searchParams.set("match", matchId);
-        window.history.replaceState({}, "", url.toString());
+        // Resume where you left off in this match (URL step > saved step > start)
+        const wanted = preferredStep ?? readSavedStep(matchId) ?? 0;
+        setCurrentIndex(Math.max(0, Math.min(rep.timeline.length - 1, wanted)));
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to load match review.");
       } finally {
@@ -136,7 +161,10 @@ export default function App() {
             ? paramMatch
             : list[0]?.match_id;
         if (initialId) {
-          await loadMatch(initialId);
+          const stepParam = Number(new URLSearchParams(window.location.search).get("step"));
+          const urlStep =
+            initialId === paramMatch && Number.isInteger(stepParam) && stepParam >= 1 ? stepParam - 1 : null;
+          await loadMatch(initialId, urlStep);
         } else {
           setLoading(false);
         }
@@ -189,18 +217,27 @@ export default function App() {
     [searchQuery, report, loadMatch]
   );
 
-  const handleSearchChange = useCallback(
-    async (q: string) => {
-      setSearchQuery(q);
+  const handleSearchChange = useCallback((q: string) => setSearchQuery(q), []);
+
+  // Debounced library search; a sequence guard drops out-of-order responses
+  useEffect(() => {
+    if (!searchMountedRef.current) {
+      searchMountedRef.current = true;
+      return;
+    }
+    const seq = ++searchSeqRef.current;
+    const timer = window.setTimeout(async () => {
       try {
-        const list = await listMatches(selectedAccount || undefined, q || undefined);
-        setMatches(list);
+        const list = await listMatches(selectedAccount || undefined, searchQuery || undefined);
+        if (seq === searchSeqRef.current) setMatches(list);
       } catch {
         // ignore transient search error
       }
-    },
-    [selectedAccount]
-  );
+    }, 180);
+    return () => window.clearTimeout(timer);
+    // selectedAccount changes are fetched by handleAccountFilterChange
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchQuery]);
 
   const handleDeleteMatch = useCallback(
     async (matchId: string, title: string) => {
@@ -266,58 +303,218 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [isPlaying, report]);
 
-  // Keyboard shortcuts
+  const currentSnapshot = report?.timeline[currentIndex] ?? null;
+
+  // Persist position per match and mirror it into the URL (?match=…&step=…) for reload/deep links
+  useEffect(() => {
+    if (!report) return;
+    const matchId = report.match_meta.match_id;
+    try {
+      window.localStorage.setItem(STEP_STORAGE_PREFIX + matchId, String(currentIndex));
+    } catch {
+      // ignore storage errors
+    }
+    const url = new URL(window.location.href);
+    url.searchParams.set("match", matchId);
+    url.searchParams.set("step", String(currentIndex + 1));
+    window.history.replaceState({}, "", url.toString());
+  }, [report, currentIndex]);
+
+  const timelineLength = report?.timeline.length ?? 0;
+
+  const selectIndex = useCallback(
+    (idx: number) => {
+      if (timelineLength === 0) return;
+      clearOverlay();
+      setIsPlaying(false);
+      setCurrentIndex(Math.max(0, Math.min(timelineLength - 1, idx)));
+    },
+    [timelineLength, clearOverlay]
+  );
+
+  const stepBy = useCallback(
+    (delta: number) => {
+      if (timelineLength === 0) return;
+      clearOverlay();
+      setCurrentIndex((i) => Math.max(0, Math.min(timelineLength - 1, i + delta)));
+    },
+    [timelineLength, clearOverlay]
+  );
+
+  const togglePlay = useCallback(() => setIsPlaying((p) => !p), []);
+
+  const findIndexFrom = useCallback(
+    (from: number, direction: 1 | -1, predicate: (t: ReviewReport["timeline"][number]) => boolean, wrap: boolean) => {
+      if (!report) return -1;
+      const n = report.timeline.length;
+      for (let step = 1; step <= n; step += 1) {
+        let i = from + direction * step;
+        if (i < 0 || i >= n) {
+          if (!wrap) return -1;
+          i = (i + n) % n;
+        }
+        if (predicate(report.timeline[i])) return i;
+      }
+      return -1;
+    },
+    [report]
+  );
+
+  const jumpKeyMoment = useCallback(
+    (direction: 1 | -1) => {
+      const idx = findIndexFrom(currentIndex, direction, (t) => t.key_moment !== null, true);
+      if (idx >= 0) selectIndex(idx);
+    },
+    [findIndexFrom, currentIndex, selectIndex]
+  );
+
+  const jumpPovTurn = useCallback(
+    (direction: 1 | -1) => {
+      if (!report) return;
+      const pov = report.match_meta.pov_color;
+      const idx = findIndexFrom(currentIndex, direction, (t) => t.active_player === pov, false);
+      if (idx >= 0) selectIndex(idx);
+    },
+    [report, findIndexFrom, currentIndex, selectIndex]
+  );
+
+  const focusCoachComposer = useCallback(() => {
+    setActiveTab("coach");
+    window.requestAnimationFrame(() => {
+      document.getElementById("coach-question-input")?.focus();
+    });
+  }, []);
+
+  const askCoach = useCallback((question: string) => {
+    coachRequestIdRef.current += 1;
+    setCoachRequest({ id: coachRequestIdRef.current, text: question });
+    setActiveTab("coach");
+  }, []);
+
+  // Keyboard shortcuts (see ShortcutsDialog for the list)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "Escape") {
+        if (showShortcuts) setShowShortcuts(false);
+        else if (showImport) setShowImport(false);
+        else {
+          clearOverlay();
+          setPinnedTarget(null);
+        }
+        return;
+      }
+      if (isTypingTarget(e.target) || showImport) return;
+      if (e.key === "?") {
+        e.preventDefault();
+        setShowShortcuts((v) => !v);
+        return;
+      }
+      if (showShortcuts) return;
+      if (e.key === "/") {
+        e.preventDefault();
+        if (sidebarCollapsed && window.innerWidth > 1160) toggleSidebar();
+        if (window.innerWidth <= 1160) setMobileSidebarOpen(true);
+        window.requestAnimationFrame(() => document.getElementById("match-search-input")?.focus());
+        return;
+      }
       if (!report) return;
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        clearOverlay();
-        setCurrentIndex((i) => Math.max(0, i - 1));
-      } else if (e.key === "ArrowRight") {
-        e.preventDefault();
-        clearOverlay();
-        setCurrentIndex((i) => Math.min(report.timeline.length - 1, i + 1));
-      } else if (e.key === " ") {
-        e.preventDefault();
-        setIsPlaying((p) => !p);
+      switch (e.key) {
+        case "ArrowLeft":
+          e.preventDefault();
+          if (e.shiftKey) jumpPovTurn(-1);
+          else stepBy(-1);
+          break;
+        case "ArrowRight":
+          e.preventDefault();
+          if (e.shiftKey) jumpPovTurn(1);
+          else stepBy(1);
+          break;
+        case "Home":
+          e.preventDefault();
+          selectIndex(0);
+          break;
+        case "End":
+          e.preventDefault();
+          selectIndex(report.timeline.length - 1);
+          break;
+        case " ":
+          e.preventDefault();
+          togglePlay();
+          break;
+        case "n":
+        case "N":
+          jumpKeyMoment(1);
+          break;
+        case "p":
+        case "P":
+          jumpKeyMoment(-1);
+          break;
+        case "c":
+        case "C":
+          e.preventDefault();
+          focusCoachComposer();
+          break;
+        case "1":
+        case "2":
+        case "3":
+        case "4":
+          setActiveTab(TAB_ORDER[Number(e.key) - 1]);
+          break;
+        default:
+          break;
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [report, clearOverlay]);
-
-  const currentSnapshot = report?.timeline[currentIndex] ?? null;
+  }, [
+    report,
+    showImport,
+    showShortcuts,
+    sidebarCollapsed,
+    toggleSidebar,
+    clearOverlay,
+    stepBy,
+    selectIndex,
+    togglePlay,
+    jumpKeyMoment,
+    jumpPovTurn,
+    focusCoachComposer,
+  ]);
 
   const jumpToTurn = useCallback(
     (turnNum: number) => {
       if (!report) return;
       const idx = report.timeline.findIndex((t) => t.turn === turnNum);
       if (idx >= 0) {
-        clearOverlay();
-        setCurrentIndex(idx);
+        selectIndex(idx);
         setActiveTab("turn");
       }
     },
-    [report, clearOverlay]
+    [report, selectIndex]
   );
 
-  const jumpNextKeyMoment = useCallback(() => {
-    if (!report) return;
-    const nextIdx = report.timeline.findIndex((t, i) => i > currentIndex && t.key_moment !== null);
-    if (nextIdx >= 0) {
-      clearOverlay();
-      setCurrentIndex(nextIdx);
-    } else {
-      const firstIdx = report.timeline.findIndex((t) => t.key_moment !== null);
-      if (firstIdx >= 0) {
-        clearOverlay();
-        setCurrentIndex(firstIdx);
-      }
-    }
-  }, [report, currentIndex, clearOverlay]);
+  // From a coach reply: move the board but stay in the chat
+  const jumpToTurnKeepTab = useCallback(
+    (turnNum: number) => {
+      if (!report) return;
+      const idx = report.timeline.findIndex((t) => t.turn === turnNum);
+      if (idx >= 0) selectIndex(idx);
+    },
+    [report, selectIndex]
+  );
+
+  const previewOverlay = useCallback((targets: HighlightTarget[], label: string, id: string | null) => {
+    setOverlayTargets(targets);
+    setOverlayLabel(label);
+    setSelectedAltId(id);
+  }, []);
+
+  const openImport = useCallback(() => setShowImport(true), []);
+  const closeMobileSidebar = useCallback(() => setMobileSidebarOpen(false), []);
+  const openShortcuts = useCallback(() => setShowShortcuts(true), []);
+
+  const seatOrder = useMemo(() => (report ? report.match_meta.players.map((p) => p.color) : []), [report]);
 
   const starterQuestions = useMemo(() => {
     if (!report || !currentSnapshot) return [];
@@ -459,12 +656,12 @@ export default function App() {
           collapsed={sidebarCollapsed}
           mobileOpen={mobileSidebarOpen}
           onToggleCollapse={toggleSidebar}
-          onCloseMobile={() => setMobileSidebarOpen(false)}
+          onCloseMobile={closeMobileSidebar}
           onAccountChange={handleAccountFilterChange}
           onSearchChange={handleSearchChange}
           onSelectMatch={loadMatch}
           onDeleteMatch={handleDeleteMatch}
-          onOpenImport={() => setShowImport(true)}
+          onOpenImport={openImport}
         />
 
         <div className="app-main-area">
@@ -509,23 +706,23 @@ export default function App() {
               <section className="summary-strip" aria-label="Match scorecard summary">
                 <div className="summary-bar">
                   <div className="metrics-row">
-                    <div className="metric-item">
+                    <div className="metric-item" title="Blend of Solo and Social scores (50/50 when you traded or moved the robber, otherwise Solo only)">
                       <span className="metric-label">Overall</span>
                       <span className="metric-val">{report.summary.overall_grade}</span>
                     </div>
-                    <div className="metric-item">
+                    <div className="metric-item" title="Grade for your two opening settlement + road picks vs the engine's top candidates">
                       <span className="metric-label">Placements</span>
                       <span className="metric-val">{report.summary.placement_grade}</span>
                     </div>
-                    <div className="metric-item">
+                    <div className="metric-item" title="0–100: average win equity you gave up vs the engine's best line on your picks and turns (100 = matched the engine)">
                       <span className="metric-label">Solo Score</span>
                       <span className="metric-val mono">{report.summary.solo_score}</span>
                     </div>
-                    <div className="metric-item">
+                    <div className="metric-item" title="0–100 rating of your trades, robber targeting, and missed trade chances">
                       <span className="metric-label">Social &amp; Trade</span>
                       <span className="metric-val mono">{report.summary.social_score}</span>
                     </div>
-                    <div className="metric-item">
+                    <div className="metric-item" title="Resource cards you collected minus the dice-expected amount for your buildings (positive = lucky)">
                       <span className="metric-label">Dice Luck</span>
                       <span
                         className={`metric-val mono ${
@@ -569,7 +766,7 @@ export default function App() {
                     geometry={report.geometry}
                     lookup={boardLookup}
                     turnSnapshot={currentSnapshot}
-                    seatOrder={report.match_meta.players.map((p) => p.color)}
+                    seatOrder={seatOrder}
                     povColor={report.match_meta.pov_color}
                     overlayTargets={overlayTargets}
                     overlayDeltaLabel={overlayLabel}
@@ -577,20 +774,45 @@ export default function App() {
                     pinnedTarget={pinnedTarget}
                     onPinTarget={setPinnedTarget}
                     onClearOverlay={clearOverlay}
+                    headerNav={
+                      <div className="board-stepper" role="group" aria-label="Turn navigation">
+                        <button
+                          type="button"
+                          className="stepper-btn"
+                          onClick={() => stepBy(-1)}
+                          disabled={currentIndex === 0}
+                          title="Previous turn (←) · Shift+← your previous turn"
+                          aria-label="Previous turn"
+                        >
+                          ‹
+                        </button>
+                        <span className="stepper-count mono" title="Shift+←/→ jumps between your own turns">
+                          {currentIndex + 1}/{report.timeline.length}
+                        </span>
+                        <button
+                          type="button"
+                          className="stepper-btn"
+                          onClick={() => stepBy(1)}
+                          disabled={currentIndex >= report.timeline.length - 1}
+                          title="Next turn (→) · Shift+→ your next turn"
+                          aria-label="Next turn"
+                        >
+                          ›
+                        </button>
+                      </div>
+                    }
                   />
 
                   <WinProbChart
                     timeline={report.timeline}
                     players={report.match_meta.players}
+                    povColor={report.match_meta.pov_color}
                     currentIndex={currentIndex}
                     isPlaying={isPlaying}
-                    onSelectIndex={(idx) => {
-                      clearOverlay();
-                      setIsPlaying(false);
-                      setCurrentIndex(idx);
-                    }}
-                    onTogglePlay={() => setIsPlaying((p) => !p)}
-                    onJumpKeyMoment={jumpNextKeyMoment}
+                    onSelectIndex={selectIndex}
+                    onTogglePlay={togglePlay}
+                    onJumpKeyMoment={jumpKeyMoment}
+                    onShowShortcuts={openShortcuts}
                   />
                 </div>
 
@@ -612,6 +834,7 @@ export default function App() {
                         aria-selected={activeTab === id}
                         className={`tab-btn ${activeTab === id ? "active" : ""}`}
                         onClick={() => setActiveTab(id)}
+                        title={`${label} (${TAB_ORDER.indexOf(id) + 1})`}
                       >
                         <span>{label}</span>
                         {id === "coach" && coachStreaming && activeTab !== "coach" && (
@@ -633,12 +856,9 @@ export default function App() {
                       pinnedTarget={pinnedTarget}
                       onHoverRef={setInspectTarget}
                       onPinRef={handlePinRef}
-                      onPreviewOverlay={(targets, label, id) => {
-                        setOverlayTargets(targets);
-                        setOverlayLabel(label);
-                        setSelectedAltId(id);
-                      }}
+                      onPreviewOverlay={previewOverlay}
                       onClearOverlay={clearOverlay}
+                      onAskCoach={askCoach}
                     />
                   )}
 
@@ -666,6 +886,8 @@ export default function App() {
                       onPinRef={handlePinRef}
                       pinnedTarget={pinnedTarget}
                       onStreamingChange={setCoachStreaming}
+                      onJumpToTurn={jumpToTurnKeepTab}
+                      pendingQuestion={coachRequest}
                     />
                   </div>
 
@@ -676,6 +898,8 @@ export default function App() {
           )}
         </div>
       </div>
+
+      {showShortcuts && <ShortcutsDialog onClose={() => setShowShortcuts(false)} />}
 
       {showImport && (
         <MatchImportModal

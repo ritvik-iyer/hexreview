@@ -513,3 +513,14 @@ def test_best_road_edge_avoids_dead_end_and_prefers_open_port_expansion():
             state2.players["white"].settlements.add(nxt)
     chosen_corridor = _best_road_edge(state2, "red", target_vid)
     assert chosen_corridor != dead_edge
+
+
+def test_reason_without_pips_drops_redundant_pip_restatements():
+    from catan_review.evaluator import _reason_without_pips
+
+    assert _reason_without_pips("3-resource coverage, 10/36 pips", ["ore", "sheep", "wheat"]) == "3-resource coverage"
+    assert _reason_without_pips("2:1 ore port, 12/36 roll yield", ["ore"]) == "2:1 ore port"
+    # Pure pip restatements fall back to the resource list, never an empty string
+    assert _reason_without_pips("9/36 pips", ["brick", "wood"]) == "brick, wood"
+    assert _reason_without_pips("7 pips across brick, ore, wood", ["brick", "ore", "wood"]) == "brick, ore, wood"
+    assert _reason_without_pips("", []) == "balanced production"

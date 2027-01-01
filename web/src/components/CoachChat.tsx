@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { type CoachHistoryItem, askCoachStream } from "../api";
 import type { HighlightTarget } from "../types";
 import type { BoardLookup } from "../utils/boardRefs";
@@ -19,6 +19,11 @@ interface CoachMessage {
   status?: string;
 }
 
+export interface CoachQuestionRequest {
+  id: number;
+  text: string;
+}
+
 interface CoachChatProps {
   matchId: string;
   currentTurn: number;
@@ -31,6 +36,9 @@ interface CoachChatProps {
   onPinRef?: (target: HighlightTarget) => void;
   pinnedTarget?: HighlightTarget | null;
   onStreamingChange?: (streaming: boolean) => void;
+  onJumpToTurn?: (turn: number) => void;
+  /** Question pushed from elsewhere in the app (e.g. Turn Review "Ask coach"). Sent once per id. */
+  pendingQuestion?: CoachQuestionRequest | null;
 }
 
 function storageKeyFor(matchId: string): string {
@@ -67,6 +75,140 @@ function saveStoredMessages(matchId: string, messages: CoachMessage[]): void {
   }
 }
 
+interface MessageViewProps {
+  m: CoachMessage;
+  /** Only non-zero for the message currently streaming, so finished rows stay memoized. */
+  elapsedSec: number;
+  llmModel?: string | null;
+  lookup: BoardLookup;
+  onHoverRef?: (target: HighlightTarget | null) => void;
+  onPinRef?: (target: HighlightTarget) => void;
+  pinnedTarget?: HighlightTarget | null;
+  onToggleThinking: (id: number) => void;
+  onJumpToTurn?: (turn: number) => void;
+}
+
+const MessageView = React.memo(function MessageView({
+  m,
+  elapsedSec,
+  llmModel,
+  lookup,
+  onHoverRef,
+  onPinRef,
+  pinnedTarget,
+  onToggleThinking,
+  onJumpToTurn,
+}: MessageViewProps) {
+  const [copied, setCopied] = useState(false);
+
+  if (m.role === "user") {
+    return <div className="coach-msg-user">{m.text}</div>;
+  }
+
+  const isActivelyThinking = Boolean(m.streaming && !m.text && (m.thinking || m.status === "Thinking..."));
+  const hasThinkingTrace = Boolean(m.thinking && m.thinking.trim().length > 0);
+  const showInitialLoading = Boolean(m.streaming && !m.text && !isActivelyThinking);
+  const elapsed = Math.max(1, elapsedSec);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(m.text);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1400);
+    } catch {
+      // clipboard may be unavailable (non-secure context); fail silently
+    }
+  };
+
+  return (
+    <div className="coach-msg-assistant">
+      <div className="msg-meta">
+        <span>Coach ·</span>
+        {onJumpToTurn ? (
+          <button
+            type="button"
+            className="msg-turn-link"
+            onClick={() => onJumpToTurn(m.turn)}
+            title={`Jump the board to Turn ${m.turn}`}
+          >
+            Turn {m.turn}
+          </button>
+        ) : (
+          <span>Turn {m.turn}</span>
+        )}
+        <span>· {m.mode === "llm" ? (llmModel ?? "LLM") : "Deterministic Engine"}</span>
+        {!m.streaming && m.text && (
+          <button
+            type="button"
+            className={`msg-copy-btn ${copied ? "copied" : ""}`}
+            onClick={handleCopy}
+            title="Copy answer"
+            aria-label="Copy answer"
+          >
+            {copied ? "Copied" : "Copy"}
+          </button>
+        )}
+      </div>
+
+      {m.fallbackReason && (
+        <div className="msg-fallback-note">
+          LLM unavailable ({m.fallbackReason}) — showing deterministic engine summary.
+        </div>
+      )}
+
+      {showInitialLoading && (
+        <div className="coach-thinking-pill-row">
+          <span className="coach-shimmer-dot" aria-hidden="true" />
+          <span className="coach-thinking-label">{m.status ?? `Analyzing Turn ${m.turn}...`}</span>
+          <span className="coach-elapsed">{elapsed}s</span>
+        </div>
+      )}
+
+      {(isActivelyThinking || hasThinkingTrace) && (
+        <div className="coach-thinking-block">
+          <button
+            type="button"
+            className="coach-thinking-toggle"
+            onClick={() => onToggleThinking(m.id)}
+            aria-expanded={Boolean(m.thinkingExpanded)}
+          >
+            {isActivelyThinking ? (
+              <>
+                <span className="coach-shimmer-dot" aria-hidden="true" />
+                <span>Thinking...</span>
+                <span className="coach-elapsed">{elapsed}s</span>
+              </>
+            ) : (
+              <span>Thought{m.thinkingDurationSec ? ` for ${m.thinkingDurationSec}s` : ""}</span>
+            )}
+            <span className="coach-chevron" aria-hidden="true">
+              {m.thinkingExpanded ? "▾" : "▸"}
+            </span>
+          </button>
+          {m.thinkingExpanded && (
+            <div className="coach-thinking-body">
+              {hasThinkingTrace ? m.thinking : "Waiting for reasoning trace..."}
+            </div>
+          )}
+        </div>
+      )}
+
+      {m.text && (
+        <div className="coach-answer-content">
+          <RichText
+            text={m.text}
+            lookup={lookup}
+            onHoverRef={onHoverRef}
+            onPinRef={onPinRef}
+            pinnedTarget={pinnedTarget}
+          />
+          {m.streaming && <span className="stream-cursor" aria-hidden="true" />}
+        </div>
+      )}
+    </div>
+  );
+});
+
 export const CoachChat: React.FC<CoachChatProps> = ({
   matchId,
   currentTurn,
@@ -79,6 +221,8 @@ export const CoachChat: React.FC<CoachChatProps> = ({
   onPinRef,
   pinnedTarget,
   onStreamingChange,
+  onJumpToTurn,
+  pendingQuestion,
 }) => {
   const [messages, setMessages] = useState<CoachMessage[]>(() => loadStoredMessages(matchId));
   const [starters, setStarters] = useState<string[]>(defaultStarters);
@@ -94,6 +238,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
   const isNearBottomRef = useRef(true);
   const activeMatchRef = useRef(matchId);
   const activeRequestIdRef = useRef(0);
+  const lastPendingIdRef = useRef<number | null>(null);
   const idCounterRef = useRef(
     Math.max(1, ...loadStoredMessages(matchId).map((m) => (m.id ?? 0) + 1))
   );
@@ -103,18 +248,20 @@ export const CoachChat: React.FC<CoachChatProps> = ({
     onStreamingChange?.(loading);
   }, [loading, onStreamingChange]);
 
-  // Live elapsed timer while streaming/thinking
+  // Live elapsed timer while streaming/thinking (1s granularity is enough for a seconds counter)
   useEffect(() => {
     if (!loading) return;
     setNowMs(Date.now());
-    const timer = window.setInterval(() => setNowMs(Date.now()), 500);
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [loading]);
 
-  // Persist completed messages per match across tab switches / reloads within session
+  // Persist completed messages per match across tab switches / reloads within session.
+  // Skip writes while tokens stream in; the final message is persisted once streaming ends.
   useEffect(() => {
+    if (loading) return;
     saveStoredMessages(matchId, messages);
-  }, [matchId, messages]);
+  }, [matchId, messages, loading]);
 
   // Only reset/reload when switching matches (NEVER on tab switch!)
   useEffect(() => {
@@ -206,11 +353,11 @@ export const CoachChat: React.FC<CoachChatProps> = ({
     textareaRef.current?.focus();
   };
 
-  const toggleThinking = (id: number) => {
+  const toggleThinking = useCallback((id: number) => {
     setMessages((prev) =>
       prev.map((m) => (m.id === id ? { ...m, thinkingExpanded: !m.thinkingExpanded } : m))
     );
-  };
+  }, []);
 
   const submitQuestion = async (question: string) => {
     const q = question.trim();
@@ -362,6 +509,22 @@ export const CoachChat: React.FC<CoachChatProps> = ({
     }
   };
 
+  // Keep a ref to the latest submit so the pending-question effect doesn't re-fire on every render
+  const submitRef = useRef(submitQuestion);
+  submitRef.current = submitQuestion;
+
+  useEffect(() => {
+    if (!pendingQuestion || lastPendingIdRef.current === pendingQuestion.id) return;
+    lastPendingIdRef.current = pendingQuestion.id;
+    if (loading) {
+      // Don't interrupt an in-flight answer; stage the question in the composer instead
+      setInput(pendingQuestion.text);
+      textareaRef.current?.focus();
+      return;
+    }
+    void submitRef.current(pendingQuestion.text);
+  }, [pendingQuestion, loading]);
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     submitQuestion(input);
@@ -371,6 +534,8 @@ export const CoachChat: React.FC<CoachChatProps> = ({
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       submitQuestion(input);
+    } else if (e.key === "Escape") {
+      e.currentTarget.blur();
     }
   };
 
@@ -426,88 +591,22 @@ export const CoachChat: React.FC<CoachChatProps> = ({
           </div>
         ) : (
           <>
-            {messages.map((m) => {
-              const elapsedSec = m.startedAtMs
-                ? Math.max(1, Math.round((nowMs - m.startedAtMs) / 1000))
-                : 1;
-              const isActivelyThinking = Boolean(m.streaming && !m.text && (m.thinking || m.status === "Thinking..."));
-              const hasThinkingTrace = Boolean(m.thinking && m.thinking.trim().length > 0);
-              const showInitialLoading = Boolean(m.streaming && !m.text && !isActivelyThinking);
-
-              if (m.role === "user") {
-                return (
-                  <div key={m.id} className="coach-msg-user">
-                    {m.text}
-                  </div>
-                );
-              }
-
-              return (
-                <div key={m.id} className="coach-msg-assistant">
-                  <div className="msg-meta">
-                    Coach · Turn {m.turn} · {m.mode === "llm" ? (llmModel ?? "LLM") : "Deterministic Engine"}
-                  </div>
-
-                  {m.fallbackReason && (
-                    <div className="msg-fallback-note">
-                      LLM unavailable ({m.fallbackReason}) — showing deterministic engine summary.
-                    </div>
-                  )}
-
-                  {showInitialLoading && (
-                    <div className="coach-thinking-pill-row">
-                      <span className="coach-shimmer-dot" aria-hidden="true" />
-                      <span className="coach-thinking-label">{m.status ?? `Analyzing Turn ${m.turn}...`}</span>
-                      <span className="coach-elapsed">{elapsedSec}s</span>
-                    </div>
-                  )}
-
-                  {(isActivelyThinking || hasThinkingTrace) && (
-                    <div className="coach-thinking-block">
-                      <button
-                        type="button"
-                        className="coach-thinking-toggle"
-                        onClick={() => toggleThinking(m.id)}
-                        aria-expanded={Boolean(m.thinkingExpanded)}
-                      >
-                        {isActivelyThinking ? (
-                          <>
-                            <span className="coach-shimmer-dot" aria-hidden="true" />
-                            <span>Thinking...</span>
-                            <span className="coach-elapsed">{elapsedSec}s</span>
-                          </>
-                        ) : (
-                          <span>
-                            Thought{m.thinkingDurationSec ? ` for ${m.thinkingDurationSec}s` : ""}
-                          </span>
-                        )}
-                        <span className="coach-chevron" aria-hidden="true">
-                          {m.thinkingExpanded ? "▾" : "▸"}
-                        </span>
-                      </button>
-                      {m.thinkingExpanded && (
-                        <div className="coach-thinking-body">
-                          {hasThinkingTrace ? m.thinking : "Waiting for reasoning trace..."}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {m.text && (
-                    <div className="coach-answer-content">
-                      <RichText
-                        text={m.text}
-                        lookup={lookup}
-                        onHoverRef={onHoverRef}
-                        onPinRef={onPinRef}
-                        pinnedTarget={pinnedTarget}
-                      />
-                      {m.streaming && <span className="stream-cursor" aria-hidden="true" />}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+            {messages.map((m) => (
+              <MessageView
+                key={m.id}
+                m={m}
+                elapsedSec={
+                  m.streaming && m.startedAtMs ? Math.round((nowMs - m.startedAtMs) / 1000) : 0
+                }
+                llmModel={llmModel}
+                lookup={lookup}
+                onHoverRef={onHoverRef}
+                onPinRef={onPinRef}
+                pinnedTarget={pinnedTarget}
+                onToggleThinking={toggleThinking}
+                onJumpToTurn={onJumpToTurn}
+              />
+            ))}
 
             {!loading && starters.length > 0 && (
               <div className="coach-followups">

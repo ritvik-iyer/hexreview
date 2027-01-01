@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { PLAYER_HEX_COLORS, PLAYER_STROKE_COLORS, PLAYER_TEXT_COLORS } from "../api";
 import type {
   BoardGeometryPayload,
@@ -23,7 +23,11 @@ interface HexBoardProps {
   pinnedTarget?: HighlightTarget | null;
   onPinTarget?: (target: HighlightTarget | null) => void;
   onClearOverlay?: () => void;
+  /** Compact turn stepper rendered in the board header so navigation never needs scrolling. */
+  headerNav?: React.ReactNode;
 }
+
+const IDS_STORAGE_KEY = "catanreview.board.showIds";
 
 const TERRAIN_FILLS: Record<Terrain, string> = {
   wood: "#3D6B4F",
@@ -110,11 +114,46 @@ export const HexBoard: React.FC<HexBoardProps> = ({
   pinnedTarget,
   onPinTarget,
   onClearOverlay,
+  headerNav,
 }) => {
   const { view_box, hexes, vertices, edges, ports } = geometry;
   const { board_state, players_state, active_player, roll_total, turn, phase } = turnSnapshot;
   const [hoveredTarget, setHoveredTarget] = useState<HighlightTarget | null>(null);
-  const [showIds, setShowIds] = useState(false);
+  const [showIds, setShowIds] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(IDS_STORAGE_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
+
+  const toggleIds = () => {
+    setShowIds((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(IDS_STORAGE_KEY, String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  // "I" toggles the ID overlay (ignored while typing)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const el = e.target as HTMLElement | null;
+      const tag = el?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el?.isContentEditable) return;
+      if (e.key === "i" || e.key === "I") {
+        e.preventDefault();
+        toggleIds();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const portByEdge = useMemo(
     () => new Map(ports.map((p) => [p.edge_id, p])),
@@ -177,7 +216,7 @@ export const HexBoard: React.FC<HexBoardProps> = ({
               ? `Opening Draft · Pick #${turn + 1} (${activePlayerInfo?.name ?? active_player})`
               : phase === "game_over"
                 ? `Turn ${turn} · Final Board`
-                : `Turn ${turn} · ${activePlayerInfo?.name ?? active_player}'s Turn`}
+                : `Turn ${turn} · ${activePlayerInfo?.name ?? active_player}${active_player === povColor ? " (You)" : "'s Turn"}`}
           </span>
           {roll_total !== null && (
             <span className={`roll-pill ${roll_total === 7 ? "seven" : ""}`}>
@@ -187,6 +226,7 @@ export const HexBoard: React.FC<HexBoardProps> = ({
         </div>
 
         <div className="board-controls">
+          {headerNav}
           {pinnedTarget && (
             <button
               type="button"
@@ -194,7 +234,7 @@ export const HexBoard: React.FC<HexBoardProps> = ({
               onClick={() => onPinTarget?.(null)}
               title="Clear pinned highlight"
             >
-              Pinned {pinnedTarget.label} ×
+              {pinnedTarget.label} ×
             </button>
           )}
           {overlayTargets.length > 0 && (
@@ -204,7 +244,7 @@ export const HexBoard: React.FC<HexBoardProps> = ({
               onClick={() => onClearOverlay?.()}
               title="Clear engine preview"
             >
-              Engine Preview ×
+              Preview ×
             </button>
           )}
           <button
@@ -212,7 +252,7 @@ export const HexBoard: React.FC<HexBoardProps> = ({
             type="button"
             className={`board-id-toggle ${showIds ? "active" : ""}`}
             aria-pressed={showIds}
-            onClick={() => setShowIds((prev) => !prev)}
+            onClick={toggleIds}
             title="Show vertex (V#) and hex (H#) IDs across the board"
           >
             IDs
@@ -834,8 +874,10 @@ export const HexBoard: React.FC<HexBoardProps> = ({
               <div className="hud-head">
                 <span className="hud-name" style={{ color: PLAYER_TEXT_COLORS[color] }}>
                   <span className="color-dot" style={{ backgroundColor: PLAYER_HEX_COLORS[color] }} />
-                  {ps.name}
-                  {isPov ? " (You)" : ""}
+                  <span className="hud-name-text" title={`${ps.name}${isPov ? " (You)" : ""}`}>
+                    {ps.name}
+                    {isPov ? " (You)" : ""}
+                  </span>
                 </span>
                 <span className="hud-vp">{ps.public_vp} VP</span>
               </div>

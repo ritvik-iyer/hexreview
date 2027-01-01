@@ -2,6 +2,26 @@
 
 All notable changes to **CatanReview** (backend, web app, and passive Chrome MV3 extension) are documented here in reverse chronological order.
 
+## [0.2.7] - 2027-01-01
+
+### Added
+- **Always-reachable turn navigation:** Compact `‹ n/N ›` stepper in the board header (no more scrolling to the playback bar), a `n/N` counter beside the scrubber, and previous/next **Key moment** controls.
+- **Keyboard shortcuts + reference dialog (`?`):** `←/→` turn, `Shift+←/→` jump between *your* turns, `P`/`N` previous/next key moment, `Home`/`End`, `Space` play, `1–4` switch tabs, `C` focus the coach composer, `/` search the library, `I` toggle board IDs, `Esc` clear pins/previews and close dialogs. Buttons and tabs show their shortcut in tooltips.
+- **Resume where you left off:** The current position is saved per match and mirrored into the URL (`?match=…&step=…`), so reloads, deep links, and switching between matches return you to the same turn.
+- **Win-probability chart hover:** Hover anywhere on the chart for a tooltip with the turn, its key-moment headline, and all four players' equities ranked; your own line is drawn heavier and on top, and the opening draft region is shaded.
+- **Turn Review → Coach hand-off:** "Ask coach why →" on every Played-vs-Engine section sends a turn-specific question (naming the exact vertices/edges and the engine's preferred line) straight to Ask Coach. If the coach is mid-answer, the question is staged in the composer instead of interrupting.
+- **Coach reply utilities:** Hover-revealed **Copy** button on answers, and clickable `Turn N` anchors that move the board to the turn an answer was about while staying in the chat.
+- **Markdown tables and rules** in coach replies (GFM pipe tables with interactive `V#`/`E#`/`H#` chips inside cells; `---` renders as a divider).
+- **Metric explanations:** Hover any scorecard metric (Overall, Placements, Solo, Social, Dice Luck) for a one-line definition.
+
+### Changed
+- **Performance:** Memoized `RichText`, `TurnInspector`, `WinProbChart`, `SocialPanel`, `LuckStatsPanel`, and `MatchSidebar` with stable callbacks in `App.tsx`; coach messages render through a memoized row so streamed tokens, the 1s elapsed timer, and board hovers no longer re-parse the whole chat history. Chat history is persisted once per completed answer instead of on every streamed token.
+- **Library search** is debounced (180ms) with a sequence guard so out-of-order responses can't overwrite newer results.
+- **Turn Review** scrolls back to the top when you move to a new turn.
+- **Cleaner opening-draft notes:** Notes now name both spots as chips and drop duplicated pip text, e.g. "Played V36 (10 pips; 3-resource coverage) at 45.7% win rate. Engine preferred V39 (10 pips; brick, ore), +1.3% win equity." Existing matches pick this up when re-analyzed or re-imported.
+- **Decluttered:** Removed the redundant sidebar-footer Import button (the top-bar button and collapsed-rail `+` remain), shortened board chips to `V12 ×` / `Preview ×`, and made the board's **IDs** toggle persistent.
+- **Lockstep versioning:** Bumped backend (`pyproject.toml`, `api.py`), web (`web/package.json`), and extension (`manifest.json`, `package.json`, `HOOK_VERSION`) to `0.2.7`.
+
 ## [0.2.6] - 2027-01-01
 
 ### Added

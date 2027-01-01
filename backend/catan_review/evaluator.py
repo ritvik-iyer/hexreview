@@ -307,6 +307,22 @@ def _score_vertex_spot(state: GameState, color: Color, vid: int) -> float:
     return _objective_spot_metrics(state, color, vid, round_num=2)[0]
 
 
+def _reason_without_pips(reason: str, resources: list[str]) -> str:
+    """Drop pip restatements ("10/36 pips", "12/36 roll yield", "9 pips across …") from a
+    candidate reason, since the note already states the pip count. Falls back to the
+    resource list so the note never ends up empty."""
+    if " pips across " in reason:
+        return ", ".join(resources) if resources else "balanced production"
+    parts = [p.strip() for p in reason.split(",")]
+    kept = [
+        p for p in parts
+        if p and "/36" not in p and not p.split(" ", 1)[0].isdigit()
+    ]
+    if kept:
+        return ", ".join(kept)
+    return ", ".join(resources) if resources else "balanced production"
+
+
 def _smart_discard(state: GameState, color: Color) -> None:
     """Discard surplus cards least useful for the player's nearest legal build (no random loss)."""
     p = state.players[color]
@@ -802,14 +818,19 @@ def grade_opening_placements(trace: MatchTrace, graph: BoardGraph) -> list[Place
 
             is_pov = actor == trace.pov_color
             letter = grade_from_delta(actual_delta)
+            actual_why = _reason_without_pips(actual_reason, actual_res)
             if abs(actual_delta) <= 0.008:
-                note = f"Top-tier pick ({actual_pips} pips): {actual_reason} ({actual_p*100:.1f}% simulated win rate)."
+                note = (
+                    f"Top-tier pick: V{chosen_v} ({actual_pips} pips; {actual_why}) "
+                    f"at {actual_p*100:.1f}% simulated win rate."
+                )
             else:
                 best_alt = top_alts[0]
+                best_why = _reason_without_pips(best_alt.reason, best_alt.resources)
                 note = (
-                    f"Picked {actual_pips} pips ({actual_reason}, {actual_p*100:.1f}% win prob), "
-                    f"trailing V{best_alt.vertex_id} ({best_alt.pips} pips: {best_alt.reason}) "
-                    f"by {abs(actual_delta)*100:.1f}% CRN win equity."
+                    f"Played V{chosen_v} ({actual_pips} pips; {actual_why}) at {actual_p*100:.1f}% win rate. "
+                    f"Engine preferred V{best_alt.vertex_id} ({best_alt.pips} pips; {best_why}), "
+                    f"+{abs(actual_delta)*100:.1f}% win equity."
                 )
 
             grades.append(

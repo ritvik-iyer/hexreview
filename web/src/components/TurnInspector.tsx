@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useMemo, useRef } from "react";
 import { PLAYER_HEX_COLORS, PLAYER_TEXT_COLORS } from "../api";
 import type {
   AlternativeMove,
@@ -25,6 +25,8 @@ interface TurnInspectorProps {
   onPinRef: (target: HighlightTarget) => void;
   onPreviewOverlay: (targets: HighlightTarget[], label: string, id: string | null) => void;
   onClearOverlay: () => void;
+  /** Sends a turn-specific question to the Coach tab. */
+  onAskCoach?: (question: string) => void;
 }
 
 function summarizeEvent(ev: Record<string, unknown>, nameMap: Record<string, string>): string {
@@ -80,7 +82,25 @@ function formatDeltaPct(delta: number): string {
   return `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`;
 }
 
-export const TurnInspector: React.FC<TurnInspectorProps> = ({
+const AskCoachButton: React.FC<{ question: string; onAsk?: (q: string) => void; label?: string }> = ({
+  question,
+  onAsk,
+  label = "Ask coach why",
+}) => {
+  if (!onAsk) return null;
+  return (
+    <button
+      type="button"
+      className="ask-coach-link"
+      onClick={() => onAsk(question)}
+      title={question}
+    >
+      {label} <span aria-hidden="true">→</span>
+    </button>
+  );
+};
+
+const TurnInspectorImpl: React.FC<TurnInspectorProps> = ({
   snapshot,
   players,
   placements,
@@ -92,9 +112,19 @@ export const TurnInspector: React.FC<TurnInspectorProps> = ({
   onPinRef,
   onPreviewOverlay,
   onClearOverlay,
+  onAskCoach,
 }) => {
-  const nameMap: Record<string, string> = Object.fromEntries(players.map((p) => [p.color, p.name]));
-  const seatOrder: Color[] = players.map((p) => p.color);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const nameMap: Record<string, string> = useMemo(
+    () => Object.fromEntries(players.map((p) => [p.color, p.name])),
+    [players]
+  );
+  const seatOrder: Color[] = useMemo(() => players.map((p) => p.color), [players]);
+
+  // New turn → start reading from the top instead of wherever the previous turn was scrolled
+  useEffect(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+  }, [snapshot.turn, snapshot.phase]);
 
   const placementsForTurn = snapshot.phase === "setup"
     ? placements.filter((p) => p.turn === snapshot.turn)
@@ -120,9 +150,23 @@ export const TurnInspector: React.FC<TurnInspectorProps> = ({
   const mainBestAltDelta = snapshot.alternatives[0]?.win_prob_delta ?? 0;
   const mainMatchesBest = snapshot.alternatives.length > 0 && mainBestAltDelta <= 0.005;
   const mainPlayedSummary = summarizeDecisionEvents(snapshot.events, nameMap);
+  const isPovTurn = snapshot.active_player === povColor;
+  const activeName = nameMap[snapshot.active_player] ?? snapshot.active_player;
+
+  let mainAskQuestion: string;
+  if (snapshot.alternatives.length > 0 && mainBestAltDelta > 0.005) {
+    const bestTitle = lookup.formatAlternativeLabel(snapshot.alternatives[0].label).title;
+    mainAskQuestion = `On this turn I played: ${mainPlayedSummary}. Why does the engine prefer "${bestTitle}" (${formatDeltaPct(mainBestAltDelta)} win equity)? Explain the board reasoning and what I should have noticed.`;
+  } else if (snapshot.alternatives.length > 0) {
+    mainAskQuestion = `On this turn I played: ${mainPlayedSummary}. Was that the right plan, and what should I be setting up for my next turn?`;
+  } else if (isPovTurn) {
+    mainAskQuestion = `Was my play on this turn (${mainPlayedSummary}) right, and what should I be planning next?`;
+  } else {
+    mainAskQuestion = `What did ${activeName}'s turn (${mainPlayedSummary}) change for me, and how should I respond?`;
+  }
 
   return (
-    <div className="inspector-body" style={{ gap: 14 }}>
+    <div ref={bodyRef} className="inspector-body" style={{ gap: 14 }}>
       {snapshot.key_moment && (
         <div className={`key-moment-banner ${snapshot.key_moment.severity}`}>
           <div className="km-kicker">
@@ -194,12 +238,22 @@ export const TurnInspector: React.FC<TurnInspectorProps> = ({
             (cand) => !(cand.vertex_id === placement.vertex_id && cand.road_edge_id === placement.road_edge_id)
           );
           const hasBetterAlt = altCandidates.some((c) => c.win_prob_delta > 0.008);
+          const pickerName = nameMap[placement.player] ?? placement.player;
+          const bestCand = altCandidates[0];
+          const who = placement.is_pov ? "my" : `${pickerName}'s`;
+          const placementQuestion =
+            hasBetterAlt && bestCand
+              ? `For opening pick #${placement.pick_index + 1}, why does the engine prefer V${bestCand.vertex_id} (${lookup.vertexCombo(bestCand.vertex_id)}) with road E${bestCand.road_edge_id} over ${who} V${placement.vertex_id} (${lookup.vertexCombo(placement.vertex_id)}) with road E${placement.road_edge_id}? Cover resources, numbers, expansion room, and ports.`
+              : `For opening pick #${placement.pick_index + 1}, why was V${placement.vertex_id} (${lookup.vertexCombo(placement.vertex_id)}) with road E${placement.road_edge_id} a strong pick, and what should the follow-up plan be?`;
 
           return (
             <div key={`placement-${placement.pick_index}`}>
-              <h3 className="section-label">
-                Played vs Engine Pick · #{placement.pick_index + 1} ({nameMap[placement.player] ?? placement.player}) · Grade {placement.grade}
-              </h3>
+              <div className="section-head-row">
+                <h3 className="section-label">
+                  Played vs Engine · Pick #{placement.pick_index + 1} ({pickerName}) · Grade {placement.grade}
+                </h3>
+                <AskCoachButton question={placementQuestion} onAsk={onAskCoach} />
+              </div>
               <p className="social-copy" style={{ marginBottom: 8 }}>
                 <RichText
                   text={placement.note}
@@ -294,9 +348,16 @@ export const TurnInspector: React.FC<TurnInspectorProps> = ({
       {/* Main-Phase: Explicit Played vs Engine Recommendation */}
       {placementsForTurn.length === 0 && (
         <div>
-          <h3 className="section-label">
-            {snapshot.alternatives.length > 0 ? "Played vs Engine Recommendation" : "Action Taken This Turn"}
-          </h3>
+          <div className="section-head-row">
+            <h3 className="section-label">
+              {snapshot.alternatives.length > 0 ? "Played vs Engine Recommendation" : "Action Taken This Turn"}
+            </h3>
+            <AskCoachButton
+              question={mainAskQuestion}
+              onAsk={onAskCoach}
+              label={snapshot.alternatives.length > 0 && mainBestAltDelta > 0.005 ? "Ask coach why" : "Ask coach"}
+            />
+          </div>
           <div className="compare-stack">
             <div
               role={snapshot.actual_highlights.length > 0 ? "button" : undefined}
@@ -447,3 +508,5 @@ export const TurnInspector: React.FC<TurnInspectorProps> = ({
     </div>
   );
 };
+
+export const TurnInspector = React.memo(TurnInspectorImpl);

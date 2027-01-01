@@ -28,7 +28,7 @@ function effLabel(eff: string): string {
   return eff.replace(/_/g, " ");
 }
 
-export const SocialPanel: React.FC<SocialPanelProps> = ({
+const SocialPanelImpl: React.FC<SocialPanelProps> = ({
   social,
   players,
   onJumpToTurn,
@@ -369,3 +369,5 @@ export const SocialPanel: React.FC<SocialPanelProps> = ({
     </div>
   );
 };
+
+export const SocialPanel = React.memo(SocialPanelImpl);

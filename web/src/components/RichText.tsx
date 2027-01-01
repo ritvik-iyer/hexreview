@@ -210,7 +210,18 @@ function renderInline(
   return out;
 }
 
-export const RichText: React.FC<RichTextProps> = ({
+const TABLE_ROW_RE = /^\s*\|.*\|\s*$/;
+const TABLE_SEP_RE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+const HR_RE = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/;
+
+function splitTableRow(line: string): string[] {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|")) s = s.slice(0, -1);
+  return s.split("|").map((c) => c.trim());
+}
+
+const RichTextImpl: React.FC<RichTextProps> = ({
   text,
   lookup,
   onHoverRef,
@@ -254,6 +265,52 @@ export const RichText: React.FC<RichTextProps> = ({
 
     // Blank line
     if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+
+    // GFM pipe table: header row, separator row, then body rows
+    if (TABLE_ROW_RE.test(line) && i + 1 < lines.length && TABLE_SEP_RE.test(lines[i + 1])) {
+      const header = splitTableRow(line);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && TABLE_ROW_RE.test(lines[i])) {
+        rows.push(splitTableRow(lines[i]));
+        i += 1;
+      }
+      const startKey = i;
+      blocks.push(
+        <div key={`tbl-${startKey}`} className="md-table-wrap">
+          <table className="md-table">
+            <thead>
+              <tr>
+                {header.map((cell, ci) => (
+                  <th key={ci}>
+                    {renderInline(cell, lookup, `th-${startKey}-${ci}`, onHoverRef, onPinRef, pinnedTarget)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row, ri) => (
+                <tr key={ri}>
+                  {header.map((_, ci) => (
+                    <td key={ci}>
+                      {renderInline(row[ci] ?? "", lookup, `td-${startKey}-${ri}-${ci}`, onHoverRef, onPinRef, pinnedTarget)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+      continue;
+    }
+
+    // Horizontal rule
+    if (HR_RE.test(line)) {
+      blocks.push(<hr key={`hr-${i}`} className="md-hr" />);
       i += 1;
       continue;
     }
@@ -337,8 +394,15 @@ export const RichText: React.FC<RichTextProps> = ({
       !/^#{1,4}\s+/.test(lines[i]) &&
       !lines[i].trimStart().startsWith("> ") &&
       !/^\s*[-*•]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i])
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !HR_RE.test(lines[i]) &&
+      !(TABLE_ROW_RE.test(lines[i]) && i + 1 < lines.length && TABLE_SEP_RE.test(lines[i + 1]))
     ) {
+      pLines.push(lines[i]);
+      i += 1;
+    }
+    if (pLines.length === 0) {
+      // Defensive: never stall on an unrecognized line
       pLines.push(lines[i]);
       i += 1;
     }
@@ -356,3 +420,6 @@ export const RichText: React.FC<RichTextProps> = ({
 
   return <div className="md-body">{blocks}</div>;
 };
+
+/** Memoized: chat feeds re-render on every streamed token and hover; unchanged messages skip re-parsing. */
+export const RichText = React.memo(RichTextImpl);

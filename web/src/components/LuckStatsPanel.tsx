@@ -8,7 +8,7 @@ interface LuckStatsPanelProps {
 
 const RES_ORDER: Resource[] = ["wood", "brick", "sheep", "wheat", "ore"];
 
-export const LuckStatsPanel: React.FC<LuckStatsPanelProps> = ({ luck }) => {
+const LuckStatsPanelImpl: React.FC<LuckStatsPanelProps> = ({ luck }) => {
   const maxCount = Math.max(
     1,
     ...luck.dice_distribution.map((d) => Math.max(d.actual, d.expected))
@@ -116,3 +116,5 @@ export const LuckStatsPanel: React.FC<LuckStatsPanelProps> = ({ luck }) => {
     </div>
   );
 };
+
+export const LuckStatsPanel = React.memo(LuckStatsPanelImpl);

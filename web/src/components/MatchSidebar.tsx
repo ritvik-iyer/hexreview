@@ -25,7 +25,7 @@ function formatShortDate(iso: string): string {
   return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
-export const MatchSidebar: React.FC<MatchSidebarProps> = ({
+const MatchSidebarImpl: React.FC<MatchSidebarProps> = ({
   matches,
   accounts,
   selectedAccount,
@@ -227,21 +227,11 @@ export const MatchSidebar: React.FC<MatchSidebarProps> = ({
                 })
               )}
             </div>
-
-            <div className="sidebar-footer">
-              <button
-                id="sidebar-import-btn"
-                type="button"
-                className="btn btn-primary"
-                style={{ width: "100%" }}
-                onClick={onOpenImport}
-              >
-                + Import Match JSON
-              </button>
-            </div>
           </div>
         )}
       </aside>
     </>
   );
 };
+
+export const MatchSidebar = React.memo(MatchSidebarImpl);
