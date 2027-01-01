@@ -6,6 +6,9 @@ __pycache__/
 .ruff_cache/
 backend/.venv/
 .venv/
+backend/catan_review/_cae_engine.so
+backend/catan_review/_cae_engine.dylib
+backend/catan_review/_cae_engine.dll
 
 # Node / Web / Extension
 node_modules/
@@ -19,7 +22,7 @@ coverage/
 .env
 .env.*
 !.env.example
-data/
+/data/
 *.db
 *.db-wal
 *.db-shm

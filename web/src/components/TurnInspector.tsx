@@ -147,15 +147,18 @@ const TurnInspectorImpl: React.FC<TurnInspectorProps> = ({
     snapshot.alternatives.length > 0
       ? (snapshot.win_probs[povColor] ?? 0)
       : (snapshot.win_probs[snapshot.active_player] ?? 0);
-  const mainBestAltDelta = snapshot.alternatives[0]?.win_prob_delta ?? 0;
-  const mainMatchesBest = snapshot.alternatives.length > 0 && mainBestAltDelta <= 0.005;
+  const topAlt = snapshot.alternatives[0];
+  const mainBestAltDelta = topAlt?.win_prob_delta ?? 0;
+  const topAltWithinNoise = Boolean(topAlt?.within_noise);
+  const topAltSignificant = Boolean(topAlt && !topAltWithinNoise && mainBestAltDelta > 0.008);
+  const mainMatchesBest = snapshot.alternatives.length > 0 && !topAltSignificant;
   const mainPlayedSummary = summarizeDecisionEvents(snapshot.events, nameMap);
   const isPovTurn = snapshot.active_player === povColor;
   const activeName = nameMap[snapshot.active_player] ?? snapshot.active_player;
 
   let mainAskQuestion: string;
-  if (snapshot.alternatives.length > 0 && mainBestAltDelta > 0.005) {
-    const bestTitle = lookup.formatAlternativeLabel(snapshot.alternatives[0].label).title;
+  if (topAltSignificant && topAlt) {
+    const bestTitle = lookup.formatAlternativeLabel(topAlt.label).title;
     mainAskQuestion = `On this turn I played: ${mainPlayedSummary}. Why does the engine prefer "${bestTitle}" (${formatDeltaPct(mainBestAltDelta)} win equity)? Explain the board reasoning and what I should have noticed.`;
   } else if (snapshot.alternatives.length > 0) {
     mainAskQuestion = `On this turn I played: ${mainPlayedSummary}. Was that the right plan, and what should I be setting up for my next turn?`;
@@ -228,7 +231,8 @@ const TurnInspectorImpl: React.FC<TurnInspectorProps> = ({
       {/* Opening Draft: Explicit Played vs Engine Recommendation */}
       {placementsForTurn.length > 0 &&
         placementsForTurn.map((placement) => {
-          const isBest = Math.abs(placement.win_prob_delta) <= 0.008;
+          const isTied = Boolean(placement.within_noise);
+          const isBest = !isTied && Math.abs(placement.win_prob_delta) <= 0.008;
           const playedId = `played-place-${placement.pick_index}`;
           const playedTargets: HighlightTarget[] = [
             { kind: "vertex", vertex_id: placement.vertex_id, label: `V${placement.vertex_id}` },
@@ -237,10 +241,11 @@ const TurnInspectorImpl: React.FC<TurnInspectorProps> = ({
           const altCandidates = placement.top_alternatives.filter(
             (cand) => !(cand.vertex_id === placement.vertex_id && cand.road_edge_id === placement.road_edge_id)
           );
-          const hasBetterAlt = altCandidates.some((c) => c.win_prob_delta > 0.008);
+          const hasBetterAlt = !isTied && altCandidates.some((c) => c.win_prob_delta > 0.008);
           const pickerName = nameMap[placement.player] ?? placement.player;
           const bestCand = altCandidates[0];
           const who = placement.is_pov ? "my" : `${pickerName}'s`;
+          const sePct = placement.win_prob_se ? `±${(placement.win_prob_se * 100).toFixed(1)}% SE` : "";
           const placementQuestion =
             hasBetterAlt && bestCand
               ? `For opening pick #${placement.pick_index + 1}, why does the engine prefer V${bestCand.vertex_id} (${lookup.vertexCombo(bestCand.vertex_id)}) with road E${bestCand.road_edge_id} over ${who} V${placement.vertex_id} (${lookup.vertexCombo(placement.vertex_id)}) with road E${placement.road_edge_id}? Cover resources, numbers, expansion room, and ports.`
@@ -280,6 +285,7 @@ const TurnInspectorImpl: React.FC<TurnInspectorProps> = ({
                     <div className="compare-badge-row">
                       <span className="compare-badge played">PLAYED</span>
                       {isBest && <span className="compare-badge best">ENGINE BEST</span>}
+                      {isTied && <span className="compare-badge noise">WITHIN NOISE</span>}
                     </div>
                     <div className="compare-title">{lookup.vertexCombo(placement.vertex_id)}</div>
                     <div className="compare-sub">
@@ -288,9 +294,14 @@ const TurnInspectorImpl: React.FC<TurnInspectorProps> = ({
                   </div>
                   <div className="compare-prob-col">
                     <span className="compare-prob">{(placement.win_prob * 100).toFixed(1)}%</span>
-                    <span className={`compare-delta ${isBest ? "pos" : "neg"}`}>
-                      {isBest ? "Top pick" : `${formatDeltaPct(placement.win_prob_delta)} vs best`}
+                    <span className={`compare-delta ${isBest ? "pos" : isTied ? "muted" : "neg"}`}>
+                      {isBest
+                        ? "Top pick"
+                        : isTied
+                          ? `Tied${sePct ? ` (${sePct})` : ""}`
+                          : `${formatDeltaPct(placement.win_prob_delta)} vs best`}
                     </span>
+                    {!isBest && !isTied && sePct && <span className="compare-se">{sePct}</span>}
                   </div>
                 </button>
 
@@ -301,7 +312,7 @@ const TurnInspectorImpl: React.FC<TurnInspectorProps> = ({
                     </div>
                     {altCandidates.map((cand, idx) => {
                       const cid = `place-${placement.pick_index}-${cand.vertex_id}-${cand.road_edge_id}`;
-                      const isRec = idx === 0 && cand.win_prob_delta > 0.008;
+                      const isRec = !isTied && idx === 0 && cand.win_prob_delta > 0.008;
                       const deltaLbl = formatDeltaPct(cand.win_prob_delta);
                       const targets: HighlightTarget[] = [
                         { kind: "vertex", vertex_id: cand.vertex_id, label: `V${cand.vertex_id}` },
@@ -331,7 +342,17 @@ const TurnInspectorImpl: React.FC<TurnInspectorProps> = ({
                           </div>
                           <div className="compare-prob-col">
                             <span className="compare-prob">{(cand.win_prob * 100).toFixed(1)}%</span>
-                            <span className={`compare-delta ${cand.win_prob_delta > 0 ? "pos" : cand.win_prob_delta < 0 ? "neg" : ""}`}>
+                            <span
+                              className={`compare-delta ${
+                                isTied
+                                  ? "muted"
+                                  : cand.win_prob_delta > 0
+                                    ? "pos"
+                                    : cand.win_prob_delta < 0
+                                      ? "neg"
+                                      : ""
+                              }`}
+                            >
                               {deltaLbl} vs played
                             </span>
                           </div>
@@ -355,7 +376,7 @@ const TurnInspectorImpl: React.FC<TurnInspectorProps> = ({
             <AskCoachButton
               question={mainAskQuestion}
               onAsk={onAskCoach}
-              label={snapshot.alternatives.length > 0 && mainBestAltDelta > 0.005 ? "Ask coach why" : "Ask coach"}
+              label={topAltSignificant ? "Ask coach why" : "Ask coach"}
             />
           </div>
           <div className="compare-stack">
@@ -381,7 +402,9 @@ const TurnInspectorImpl: React.FC<TurnInspectorProps> = ({
                 <div className="compare-badge-row">
                   <span className="compare-badge played">PLAYED</span>
                   {mainMatchesBest && (
-                    <span className="compare-badge best">MATCHES ENGINE BEST</span>
+                    <span className={`compare-badge ${topAltWithinNoise && mainBestAltDelta > 0.005 ? "noise" : "best"}`}>
+                      {topAltWithinNoise && mainBestAltDelta > 0.005 ? "TIED / WITHIN NOISE" : "MATCHES ENGINE BEST"}
+                    </span>
                   )}
                 </div>
                 <div className="compare-title">
@@ -411,14 +434,17 @@ const TurnInspectorImpl: React.FC<TurnInspectorProps> = ({
             {snapshot.alternatives.length > 0 && (
               <>
                 <div className="compare-sublabel">
-                  {mainBestAltDelta > 0.005
+                  {topAltSignificant
                     ? "Engine Recommended Better Line (hover to preview)"
                     : "Other Engine Lines Considered (hover to preview)"}
                 </div>
                 {snapshot.alternatives.map((alt: AlternativeMove, idx: number) => {
-                  const isRec = idx === 0 && alt.win_prob_delta > 0.005;
+                  const isNoise = Boolean(alt.within_noise);
+                  const isRec = !isNoise && idx === 0 && alt.win_prob_delta > 0.008;
                   const deltaLbl = formatDeltaPct(alt.win_prob_delta);
+                  const seLbl = alt.win_prob_se ? `±${(alt.win_prob_se * 100).toFixed(1)}% SE` : "";
                   const fmt = lookup.formatAlternativeLabel(alt.label);
+                  const detailText = alt.engine_reason ?? alt.description;
                   return (
                     <button
                       key={alt.id}
@@ -432,8 +458,8 @@ const TurnInspectorImpl: React.FC<TurnInspectorProps> = ({
                     >
                       <div className="compare-card-main">
                         <div className="compare-badge-row">
-                          <span className={`compare-badge ${isRec ? "best" : "alt"}`}>
-                            {isRec ? "RECOMMENDED" : "ALTERNATIVE"}
+                          <span className={`compare-badge ${isRec ? "best" : isNoise ? "noise" : "alt"}`}>
+                            {isRec ? "RECOMMENDED" : isNoise ? "WITHIN NOISE" : "ALTERNATIVE"}
                           </span>
                           {fmt.refCode && (
                             <span className="compare-ref-tag">{fmt.refCode}</span>
@@ -442,7 +468,7 @@ const TurnInspectorImpl: React.FC<TurnInspectorProps> = ({
                         <div className="compare-title">{fmt.title}</div>
                         <div className="compare-sub">
                           <RichText
-                            text={alt.description}
+                            text={detailText}
                             lookup={lookup}
                             onHoverRef={onHoverRef}
                             onPinRef={onPinRef}
@@ -453,9 +479,20 @@ const TurnInspectorImpl: React.FC<TurnInspectorProps> = ({
                       </div>
                       <div className="compare-prob-col">
                         <span className="compare-prob">{(alt.win_prob * 100).toFixed(1)}%</span>
-                        <span className={`compare-delta ${alt.win_prob_delta > 0 ? "pos" : alt.win_prob_delta < 0 ? "neg" : ""}`}>
+                        <span
+                          className={`compare-delta ${
+                            isNoise
+                              ? "muted"
+                              : alt.win_prob_delta > 0
+                                ? "pos"
+                                : alt.win_prob_delta < 0
+                                  ? "neg"
+                                  : ""
+                          }`}
+                        >
                           {deltaLbl} vs played
                         </span>
+                        {seLbl && <span className="compare-se">{seLbl}</span>}
                       </div>
                     </button>
                   );

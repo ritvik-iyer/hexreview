@@ -2,7 +2,7 @@
 
 **Review your Catan games from Colonist.io after they end: see where you won or lost it, turn by turn.**
 
-After a loss it's hard to tell whether it was the dice or your decisions. HexReview records your 4-player games with a small Chrome extension, then lets you step back through them once the game is over: how strong your opening placements were, where your win probability moved, which trades helped someone else more than you, and how lucky your rolls actually were. You can also ask a coach about any turn ("should I have built the city instead of the road here?").
+After a loss it's hard to tell whether it was the dice or your decisions. HexReview records your 4-player games with a small Chrome extension, then lets you step back through them once the game is over: how strong your opening placements and setup roads were, where your win probability moved, which trades helped someone else more than you, and how lucky your rolls actually were. You can also ask a coach about any turn ("should I have built the city instead of the road here?").
 
 Everything runs locally, and the LLM coach is optional.
 
@@ -10,7 +10,7 @@ Everything runs locally, and the LLM coach is optional.
 
 ## Getting started
 
-You'll need Python 3.11+, Node 22.6+, and Chrome.
+You'll need Python 3.11+, Node 22.6+, a C++20 compiler (Xcode Command Line Tools on macOS, or `g++` on Linux), and Chrome.
 
 ```bash
 git clone https://github.com/ritvik-iyer/hexreview.git
@@ -41,14 +41,14 @@ To use OpenAI, Anthropic, or Gemini instead, copy `.env.example` to `.env` and s
 
 ## How the engine works
 
-HexReview uses a custom pure-Python 4-player Catan simulator rather than a neural network or deep tree search. It tracks opponent hands strictly from public information, runs short Monte Carlo rollouts with shared dice seeds (Common Random Numbers) to compare moves, and finishes with an analytical turns-to-win model so a full game grades in a couple of seconds locally.
+HexReview uses a native multi-threaded C++20 simulator built on the MIT-licensed [`catan-analysis-engine`](https://github.com/Qasdfyk/catan-analysis-engine) and its population of 79 MAP-Elites 4-player trading bots (trained over 7.4 million games). For each match, it tracks opponent hands strictly from public information, runs full-game playouts with Successive Halving and fresh 600-game confirmation rounds, and reports paired standard errors so statistically tied moves aren't flagged as mistakes.
 
-See [docs/engine.md](docs/engine.md) for the full breakdown, formulas, limitations, and references.
+See [docs/engine.md](docs/engine.md) for the full breakdown, methods, limitations, and references.
 
 ## Things to know
 
 - **Only 4-player base Catan** is supported for now.
-- **No player-to-player trading in rollouts.** The simulator only trades with the bank and ports, so trade-heavy setups (like ore/wheat without a port) can look a little worse than they really are. The coach knows this and will point it out.
+- **Table talk is separate from playouts.** The bots simulate player-to-player trading and robber embargoes, not chat negotiations or human grudges; the optional LLM coach reviews chat context separately.
 - **Colonist.io changes its internals from time to time.** If recordings stop working after an update, open an issue with the protocol change template.
 - Press `?` in the app to see keyboard shortcuts.
 
@@ -62,4 +62,4 @@ Bug reports and PRs are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers how t
 
 ---
 
-HexReview is an unofficial fan project. It isn't affiliated with or endorsed by Colonist.io, Catan GmbH, or Asmodee. MIT licensed.
+HexReview is an unofficial fan project. It isn't affiliated with or endorsed by Colonist.io, Catan GmbH, or Asmodee. MIT licensed (see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).

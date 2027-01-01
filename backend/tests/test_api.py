@@ -14,6 +14,7 @@ FIXTURES_DIR = Path(__file__).resolve().parents[2] / "fixtures"
 
 def test_api_end_to_end_flow(tmp_path: Path, monkeypatch):
     # Isolated empty SQLite DB and offline CoachService for deterministic testing
+    monkeypatch.setenv("HEXREVIEW_PLAYOUT_SCALE", "0.12")
     test_store = MatchStorage(data_dir=str(tmp_path / "clean_api.db"))
     monkeypatch.setattr(api_module, "storage", test_store)
     monkeypatch.setenv("LLM_PROVIDER", "none")
@@ -154,6 +155,7 @@ def test_api_end_to_end_flow(tmp_path: Path, monkeypatch):
 
 
 def test_api_demo_endpoint_and_import_size_limit(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("HEXREVIEW_PLAYOUT_SCALE", "0.12")
     test_store = MatchStorage(data_dir=str(tmp_path / "demo_api.db"))
     monkeypatch.setattr(api_module, "storage", test_store)
     monkeypatch.setenv("LLM_PROVIDER", "none")

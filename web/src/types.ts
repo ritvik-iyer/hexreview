@@ -106,6 +106,9 @@ export interface AlternativeMove {
   description: string;
   win_prob: number;
   win_prob_delta: number;
+  win_prob_se?: number | null;
+  within_noise?: boolean;
+  engine_reason?: string | null;
   highlights: HighlightTarget[];
 }
 
@@ -166,6 +169,10 @@ export interface PlacementGrade {
   score: number;
   win_prob: number;
   win_prob_delta: number;
+  win_prob_se?: number | null;
+  within_noise?: boolean;
+  best_road_edge_id?: number | null;
+  road_note?: string | null;
   pips: number;
   resources: string[];
   top_alternatives: PlacementCandidate[];
@@ -192,6 +199,7 @@ export interface TradeAnalysis {
   is_on_pov_turn: boolean;
   involves_pov: boolean;
   win_prob_delta: Record<Color, number>;
+  win_prob_se?: number | null;
   classification:
     | "brilliant_leverage"
     | "smart_underdog"
@@ -226,6 +234,7 @@ export interface RobberAnalysis {
   optimal_hex: number;
   optimal_victim: Color | null;
   win_prob_delta: number;
+  win_prob_se?: number | null;
   is_revenge_rob: boolean;
   revenge_context: string | null;
   linked_chat_deal: string | null;
@@ -328,6 +337,8 @@ export interface MatchMeta {
   analysis_ms: number;
   coach_mode: "llm" | "local_engine";
   capture_warning?: string | null;
+  engine_version?: string;
+  playouts_total?: number;
 }
 
 export interface ReviewReport {
@@ -355,6 +366,7 @@ export interface MatchListItem {
   solo_score: number;
   social_score: number;
   total_turns: number;
+  engine_version?: string;
   players: PlayerInfo[];
 }
 
@@ -373,4 +385,15 @@ export interface CoachResponse {
   mode: "llm" | "local_engine";
   suggested_questions: string[];
   fallback_reason?: string | null;
+}
+
+export interface AnalysisProgress {
+  active: boolean;
+  job_id?: string;
+  match_id?: string;
+  title?: string;
+  stage?: string;
+  percent?: number;
+  message?: string;
+  elapsed_ms?: number;
 }

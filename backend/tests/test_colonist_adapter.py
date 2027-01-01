@@ -29,7 +29,8 @@ def test_raw_colonist_capture_normalizes_and_analyzes():
     assert report.match_meta.source == "colonist_ws"
     assert report.match_meta.capture_warning is None
     assert len(report.timeline) > 10
-    assert report.summary.leader_feeding_count >= 1
+    assert any(t.status == "executed" for t in report.social_analysis.trades)
+    assert report.summary.key_moments_count >= 1
 
 
 def test_colonist_dev_card_wire_ids_match_protocol():

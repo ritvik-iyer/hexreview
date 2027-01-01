@@ -2,13 +2,24 @@
 
 All notable changes to **HexReview** (formerly CatanReview; backend, web app, and passive Chrome MV3 extension) are documented here in reverse chronological order.
 
-## [Unreleased]
+## [0.4.0] - 2027-01-01
+
+### Added
+- **Engine v2 built on MIT `catan-analysis-engine`:** Vendored [`Qasdfyk/catan-analysis-engine`](https://github.com/Qasdfyk/catan-analysis-engine) (pinned at `fb916e42`, MIT License, with [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)) and its 79 MAP-Elites 4-player trading bots trained across 7.4M games, wrapped via a multi-threaded C++20 `ctypes` bridge (`cae_bridge.cpp`), verified 19-hex / 54-vertex / 72-edge topology bijection (`cae_adapter.py`), and parallel compiler (`backend/scripts/build_engine.py`, `make build-engine`).
+- **Pure-engine opening draft, setup road check, timeline, turn decisions, and social dynamics:** Replaced heuristic pre-filters and short Python rollouts with full-game Deep-mode Successive Halving + fresh 600-game confirmation playouts, paired standard errors (`±SE`), `within_noise` tie gating (`loss < 1.96 × SE`), whole-turn settling (`settle_turns`), structured move explanations (`explain()`), and paired-playout trade/robber/missed-deal evaluation with exact per-playout random steals.
+- **Live analysis progress bar & SSE endpoints:** Added non-blocking worker-thread analysis execution, `GET /api/analysis/progress`, `POST /api/matches/demo/stream`, and `POST /api/matches/{match_id}/reanalyze/stream` (plus a **Re-analyze** button in the top bar and automatic progress banner when background Chrome extension imports run).
+- **Engine quality regression suite (`backend/tests/test_engine_quality.py`):** Covers topology bijection, opening draft regression (verifying zero `99%` Pick #1 spike, chart/card parity, and OWS dominance), leader-feeding trade detection, noise gating, Python fallback correctness, and SSE progress streaming.
+
+### Fixed
+- **Pick #1 `99%` win-probability spike & chart/card contradiction:** Setup turns now pull their exact 4-player confirmation win shares from the opening review (anchored to 25% pre-draft), so Turn 0–7 chart curves and Opening Placement cards agree identically. Also fixed the Python fallback to complete the snake draft before evaluating setup states.
+- **Infinite Longest Road / Largest Army printer bug (Python fallback):** Separated one-time 2-VP awards from recurring steady-state VP pace in `expected_turns_to_win()` so wood/brick spots no longer beat strong OWS/balanced positions.
+- **Free-extra-turn & double-roll bias:** Fixed turn-alternative and trade/robber evaluators so post-roll states finish the active turn without rolling dice a second time, and whole-turn settling prevents same-turn build reordering from being flagged as mistakes.
+- **Moved-folder `bad interpreter` error in `Makefile`:** Switched `PYTEST` and `UVICORN` to `$(PYTHON) -m pytest` and `$(PYTHON) -m uvicorn` so `make start` and `make test` work cleanly after renaming or moving the repository folder.
 
 ### Changed
-- Rewrote the README, extension README, CONTRIBUTING, SECURITY, and issue/PR templates to be shorter and plainer, and to say clearly that this is a Catan review tool.
-- Added [docs/engine.md](docs/engine.md) explaining the simulator, belief tracking, CRN rollouts, analytical model, metrics, limitations, and references, linked from the README.
-- Fixed the issue templates, which were missing front matter and didn't show up as templates on GitHub.
-- Updated the web page and extension descriptions to mention Catan.
+- **UI uncertainty & Coach updates:** Updated `TurnInspector` to show `WITHIN NOISE` / `TIED` badges, paired `±SE`, setup road checks, and grounded engine explanations; updated `CoachService` prompts and context to describe Engine v2 MAP-Elites trading playouts accurately.
+- **Docs & CI:** Updated `README.md`, `docs/engine.md`, `CONTRIBUTING.md`, and `.github/workflows/ci.yml` to compile and test the native C++20 engine automatically.
+- **Lockstep versioning:** Bumped all 7 version declarations (`pyproject.toml`, `__init__.py`, `api.py`, `web/package.json`, `extension/package.json`, `extension/manifest.json`, `HOOK_VERSION`) to `0.4.0`.
 
 ## [0.3.0] - 2027-01-01
 

@@ -4,20 +4,22 @@ from __future__ import annotations
 
 import math
 import time
-from typing import Literal
+from typing import Any, Callable, Literal, Optional
 
 from .beliefs import PublicBeliefTracker
 from .board import BoardGraph, build_geometry_payload
 from .coach import generate_turn_coach_note
 from .engine import GameState
 from .evaluator import (
+    _scaled_playouts,
     compute_dice_luck,
     evaluate_turn_alternatives,
     evaluate_win_probs,
     grade_from_delta,
-    grade_opening_placements,
+    grade_opening_placements_with_timeline,
 )
 from .schema import (
+    AlternativeMove,
     ChatEntry,
     Color,
     HighlightTarget,
@@ -26,11 +28,15 @@ from .schema import (
     MatchSummary,
     MatchTrace,
     PlayerSnapshot,
-    RESOURCES,
     ReviewReport,
     TurnSnapshot,
 )
 from .social import analyze_social_dynamics
+
+AnalysisProgressCallback = Callable[[str, int, str], None]
+
+# Decisions that introduce new chance/information (cannot settle across them)
+_CHANCE_EVENT_TYPES = frozenset({"roll_dice", "buy_dev_card", "move_robber", "steal", "discard"})
 
 
 def _event_highlights(ev) -> list[HighlightTarget]:
@@ -71,17 +77,61 @@ def _player_snapshot(state: GameState, beliefs: PublicBeliefTracker, color: Colo
     )
 
 
+def _normalize_probs(raw: list[float], seat_order: list[Color]) -> dict[Color, float]:
+    probs = {c: round(float(raw[i]), 6) for i, c in enumerate(seat_order)}
+    drift = round(1.0 - sum(probs.values()), 6)
+    if drift != 0.0:
+        lead = max(probs.keys(), key=lambda c: probs[c])
+        probs[lead] = round(probs[lead] + drift, 6)
+    return probs
+
+
 def analyze_match(
     trace: MatchTrace,
     coach_mode: Literal["llm", "local_engine"] = "local_engine",
+    progress_cb: Optional[AnalysisProgressCallback] = None,
 ) -> ReviewReport:
     """Replay a MatchTrace deterministically and return a full ReviewReport."""
+    from .cae_adapter import (
+        board_to_cae_json,
+        build_cae_state_and_known,
+        cae_action_to_hr_info,
+        format_cae_explain,
+        get_cae_engine,
+        hr_event_to_cae_action,
+    )
+
     t0 = time.perf_counter()
     graph = BoardGraph(trace.board)
     geometry = build_geometry_payload(trace.board)
     seat_order = [p.color for p in sorted(trace.players, key=lambda x: x.seat_index)]
+    seat_idx = {c: i for i, c in enumerate(seat_order)}
     name_map = {p.color: p.name for p in trace.players}
     pov = trace.pov_color
+
+    last_pct = 0
+
+    def emit(stage: str, pct: int, message: str) -> None:
+        nonlocal last_pct
+        if progress_cb is None:
+            return
+        clamped = max(last_pct, min(100, int(pct)))
+        last_pct = clamped
+        try:
+            progress_cb(stage, clamped, message)
+        except Exception:
+            pass
+
+    def make_stage_cb(stage: str, start_pct: int, end_pct: int, label: str) -> Callable[[str, int, int], None]:
+        span = max(1, end_pct - start_pct)
+
+        def _cb(_st: str, done: int, total: int) -> None:
+            frac = (float(done) / float(total)) if total > 0 else 1.0
+            pct = start_pct + int(round(span * max(0.0, min(1.0, frac))))
+            detail = f"{label} ({done}/{total})" if total > 1 else label
+            emit(stage, pct, detail)
+
+        return _cb
 
     # Group events by turn number in exact chronological sequence
     events_by_turn: dict[int, list] = {}
@@ -104,19 +154,32 @@ def analyze_match(
     if not turn_nums:
         turn_nums = [0]
 
-    # Step 1: Grade all 8 opening snake-draft placements
-    placements = grade_opening_placements(trace, graph)
+    cae = get_cae_engine()
+    topo = cae.topology_map(graph) if cae is not None else None
+    board_j = board_to_cae_json(graph, topo) if (cae is not None and topo is not None) else None
 
-    # Step 2: Replay turn-by-turn capturing exact snapshots & belief trackers
+    # Step 1: Grade all 8 opening snake-draft placements (2% -> 54%)
+    emit("opening", 2, "Evaluating opening draft placements...")
+    placements, draft_probs, opening_playouts = grade_opening_placements_with_timeline(
+        trace,
+        graph,
+        progress_cb=make_stage_cb("opening", 2, 54, "Evaluating opening draft"),
+    )
+    emit("opening", 54, "Opening draft complete")
+
+    # Step 2: Replay turn-by-turn capturing exact snapshots, beliefs, and CAE batch inputs
     state = GameState(graph, seat_order=seat_order)
     beliefs = PublicBeliefTracker(seat_order, pov)
 
     state_by_turn_start: dict[int, GameState] = {}
     beliefs_by_turn_start: dict[int, PublicBeliefTracker] = {}
     state_after_roll_by_turn: dict[int, GameState] = {}
-    turn_win_probs: dict[int, dict[Color, float]] = {}
-    timeline: list[TurnSnapshot] = []
-    prev_probs: dict[Color, float] = {c: 0.25 for c in seat_order}
+    played_devs_by_kind: dict[str, int] = {}
+
+    turn_records: list[dict[str, Any]] = []
+    cae_timeline_points: list[dict[str, Any]] = []
+    cae_decisions_req: list[dict[str, Any]] = []
+    cae_decision_meta: list[dict[str, Any]] = []
 
     for turn in turn_nums:
         t_events = events_by_turn.get(turn, [])
@@ -129,6 +192,8 @@ def analyze_match(
         turn_chat: list[ChatEntry] = []
         captured_post_roll = False
         phase_for_turn: str = "setup"
+        rolled_this_turn = False
+        turn_dec_indices: list[tuple[int, bool]] = []  # (idx_in_cae_decisions_req, is_chance)
 
         for ev in t_events:
             if ev.type == "roll_dice":
@@ -154,12 +219,99 @@ def analyze_match(
                     )
                 )
 
+            # Capture POV decision points BEFORE applying the event to state
+            if cae is not None and topo is not None and state.phase == "main" and ev.actor == pov:
+                dec_phase: Optional[str] = None
+                dec_return_phase = "main_phase"
+                dec_pending_discards: Optional[list[Optional[int]]] = None
+                dec_free_roads = 0
+                dec_active_override = seat_idx[pov]
+                is_chance = ev.type in _CHANCE_EVENT_TYPES
+                cae_act: Optional[dict[str, Any]] = None
+
+                if ev.type == "roll_dice":
+                    pov_p = state.players[pov]
+                    playable_knight = (
+                        not pov_p.played_dev_this_turn
+                        and pov_p.dev_cards_known.get("knight", 0) > 0
+                    )
+                    if playable_knight:
+                        dec_phase = "roll_dice"
+                        cae_act = {"kind": "roll_dice"}
+                elif ev.type == "play_dev_card" and ev.card != "vp":
+                    dec_phase = "roll_dice" if not rolled_this_turn else "main_phase"
+                    cae_act = hr_event_to_cae_action(ev, topo, seat_idx)
+                    if ev.card == "knight":
+                        is_chance = True
+                elif ev.type == "discard":
+                    owed = sum(int(v) for v in ev.cards.values())
+                    if owed > 0:
+                        dec_phase = "discard"
+                        dec_return_phase = "main_phase"
+                        dec_pending_discards = [owed if c == pov else None for c in seat_order]
+                        dec_active_override = seat_idx[active_player]
+                        cae_act = hr_event_to_cae_action(ev, topo, seat_idx)
+                elif ev.type == "build_road" and getattr(ev, "free", False):
+                    free_left = max(1, state.players[pov].free_roads_remaining)
+                    dec_phase = "road_building"
+                    dec_free_roads = free_left
+                    cae_act = hr_event_to_cae_action(ev, topo, seat_idx)
+                elif ev.type in (
+                    "build_settlement",
+                    "build_city",
+                    "build_road",
+                    "buy_dev_card",
+                    "maritime_trade",
+                    "end_turn",
+                ):
+                    if rolled_this_turn:
+                        dec_phase = "main_phase"
+                        cae_act = hr_event_to_cae_action(ev, topo, seat_idx)
+
+                if dec_phase is not None and cae_act is not None:
+                    d_snap, d_known = build_cae_state_and_known(
+                        state,
+                        beliefs,
+                        pov,
+                        topo,
+                        played_devs_by_kind,
+                        phase=dec_phase,
+                        return_phase=dec_return_phase,
+                        pending_discards=dec_pending_discards,
+                        free_roads_left=dec_free_roads,
+                        active_seat_override=dec_active_override,
+                    )
+                    req_idx = len(cae_decisions_req)
+                    # Mark previous non-chance decision on this same turn as leading into this one
+                    if turn_dec_indices:
+                        prev_i, prev_was_chance = turn_dec_indices[-1]
+                        if not prev_was_chance:
+                            cae_decisions_req[prev_i]["leads_on"] = True
+                    cae_decisions_req.append(
+                        {
+                            "turn": turn,
+                            "state_idx": req_idx,
+                            "seat": seat_idx[pov],
+                            "state": d_snap,
+                            "known": d_known,
+                            "played_action": cae_act,
+                            "leads_on": False,
+                        }
+                    )
+                    cae_decision_meta.append({"turn": turn, "event_type": ev.type})
+                    turn_dec_indices.append((req_idx, is_chance))
+
+            if ev.type == "play_dev_card":
+                dk = "vp" if ev.card in ("vp", "victory_point") else ev.card
+                played_devs_by_kind[dk] = played_devs_by_kind.get(dk, 0) + 1
+            if ev.type == "roll_dice":
+                rolled_this_turn = True
+
             actual_highlights.extend(_event_highlights(ev))
             info = state.apply_event(ev, strict=False)
             beliefs.observe(ev, info, state)
 
             if ev.type == "roll_dice" and not captured_post_roll:
-                # Snapshot after roll distribution (before build decisions) for alternative search
                 if ev.total != 7:
                     state_after_roll_by_turn[turn] = state.clone()
                     captured_post_roll = True
@@ -167,73 +319,248 @@ def analyze_match(
         if not captured_post_roll and phase_for_turn == "main":
             state_after_roll_by_turn[turn] = state_by_turn_start[turn].clone()
 
-        # Evaluate 4-player win probabilities using exact Bayesian belief sampling
-        probs = evaluate_win_probs(
-            state,
-            beliefs=beliefs,
-            rollouts=(8 if phase_for_turn == "main" else 0),
-            horizon_turns=24,
-            seed=100 + turn * 11,
-        )
-        turn_win_probs[turn] = probs
-        deltas = {c: round(probs[c] - prev_probs[c], 4) for c in seat_order}
-        prev_probs = probs
-
-        # Alternatives for POV main-phase turns
-        alternatives = []
-        if phase_for_turn == "main" and active_player == pov and turn in state_after_roll_by_turn:
-            if state.phase != "game_over":
-                alternatives = evaluate_turn_alternatives(
-                    state_after_roll_by_turn[turn],
-                    state,
-                    probs,
-                    pov,
-                    seed=100 + turn * 11,
-                    actual_events=t_events,
-                    beliefs=beliefs,
-                )
-
         if state.phase == "game_over":
             phase_for_turn = "game_over"
 
-        players_snap = {
-            c: _player_snapshot(state, beliefs, c, name_map[c]) for c in seat_order
-        }
+        players_snap = {c: _player_snapshot(state, beliefs, c, name_map[c]) for c in seat_order}
+        turn_records.append(
+            {
+                "turn": turn,
+                "phase": phase_for_turn,
+                "active_player": active_player,
+                "roll_total": roll_total,
+                "t_events": t_events,
+                "actual_highlights": actual_highlights,
+                "turn_chat": turn_chat,
+                "board_snap": state.board_snapshot(),
+                "players_snap": players_snap,
+                "state_end": state.clone(),
+                "beliefs_end": beliefs.clone(),
+            }
+        )
 
+        # Queue end-of-turn state for batched CAE timeline simulation
+        if cae is not None and topo is not None and phase_for_turn == "main" and state.winner is None:
+            has_end = any(e.type == "end_turn" for e in t_events)
+            next_seat = (
+                seat_idx[state.active_player]
+                if has_end
+                else (seat_idx[active_player] + 1) % len(seat_order)
+            )
+            tl_snap, tl_known = build_cae_state_and_known(
+                state,
+                beliefs,
+                pov,
+                topo,
+                played_devs_by_kind,
+                phase="roll_dice",
+                active_seat_override=next_seat,
+            )
+            cae_timeline_points.append(
+                {
+                    "turn": turn,
+                    "pov_seat": seat_idx[pov],
+                    "state": tl_snap,
+                    "known": tl_known,
+                }
+            )
+
+    # Step 3: Evaluate Win-Probability Timeline (40% -> 65%) and POV Decisions (65% -> 88%)
+    timeline_playouts = 0
+    decision_playouts = 0
+    turn_win_probs: dict[int, dict[Color, float]] = {}
+    turn_alternatives_by_turn: dict[int, list[AlternativeMove]] = {}
+
+    if cae is not None and topo is not None and board_j is not None:
+        emit("timeline", 55, "Simulating win-probability timeline...")
+        cae_tl_by_turn: dict[int, dict[Color, float]] = {}
+        if cae_timeline_points:
+            tl_results = cae.eval_timeline(
+                {
+                    "board": board_j,
+                    "points": cae_timeline_points,
+                    "playouts": _scaled_playouts(400, minimum=60),
+                    "seed": 202,
+                },
+                progress_cb=make_stage_cb("timeline", 55, 65, "Simulating win-probability timeline"),
+            )
+            for item in tl_results:
+                t_id = int(item["turn"])
+                cae_tl_by_turn[t_id] = _normalize_probs(item["win_probs"], seat_order)
+                timeline_playouts += int(item.get("playouts", 0))
+        emit("timeline", 65, "Win-probability timeline complete")
+
+        for rec in turn_records:
+            t_id = rec["turn"]
+            st_end: GameState = rec["state_end"]
+            if st_end.winner is not None:
+                turn_win_probs[t_id] = {c: (1.0 if c == st_end.winner else 0.0) for c in seat_order}
+            elif rec["phase"] == "setup" and t_id in draft_probs:
+                turn_win_probs[t_id] = draft_probs[t_id]
+            elif t_id in cae_tl_by_turn:
+                turn_win_probs[t_id] = cae_tl_by_turn[t_id]
+            else:
+                turn_win_probs[t_id] = {c: 0.25 for c in seat_order}
+
+        # Batched POV turn-decision review
+        emit("decisions", 66, "Reviewing turn decisions & alternatives...")
+        if cae_decisions_req:
+            dec_results = cae.review_decisions(
+                {
+                    "board": board_j,
+                    "decisions": cae_decisions_req,
+                    "first_playouts": _scaled_playouts(32, minimum=12),
+                    "finalists": 3,
+                    "confirm_playouts": _scaled_playouts(600, minimum=80),
+                    "seed": 303,
+                },
+                progress_cb=make_stage_cb("decisions", 66, 88, "Reviewing turn decisions"),
+            )
+
+            # Group non-skipped decisions by match_turn and pick the primary decision to display per turn
+            decs_by_turn: dict[int, list[dict[str, Any]]] = {}
+            for item in dec_results:
+                if item.get("skipped"):
+                    continue
+                decision_playouts += int(item.get("playouts", 0))
+                mt = int(item.get("match_turn", 0))
+                decs_by_turn.setdefault(mt, []).append(item)
+
+            for mt, items in decs_by_turn.items():
+                # Choose the most impactful decision on this turn (non-noise loss prioritized, then raw loss)
+                best_dec = max(
+                    items,
+                    key=lambda d: (
+                        0 if d.get("within_noise", True) else 1,
+                        float(d.get("loss", 0.0)),
+                    ),
+                )
+                dec_within_noise = bool(best_dec.get("within_noise", False))
+                dec_loss = float(best_dec.get("loss", 0.0))
+                dec_explain = format_cae_explain(best_dec.get("explain"), topo, seat_order, name_map)
+
+                alts_out: list[AlternativeMove] = []
+                for alt in best_dec.get("alternatives", []):
+                    act_j = alt.get("action") or {}
+                    a_id, a_lbl, a_type, a_hl = cae_action_to_hr_info(act_j, topo, seat_order, name_map)
+                    alt_wp = round(float(alt.get("win_prob", 0.0)), 4)
+                    raw_delta = float(alt.get("delta", 0.0))
+                    # Respect whole-turn settling: if settle_turns lowered this decision's loss,
+                    # don't advertise a settled/reordered move as a large mistake.
+                    eff_delta = round(min(raw_delta, dec_loss) if raw_delta > 0 and dec_loss < raw_delta else raw_delta, 4)
+                    alt_se = round(float(alt.get("error", 0.0)), 4)
+                    alt_noise = bool(alt.get("within_noise", False)) or (dec_within_noise and eff_delta > 0)
+                    is_best_alt = bool(alt.get("is_best", False))
+                    reason = dec_explain if (is_best_alt and dec_explain) else None
+
+                    if reason:
+                        desc = reason
+                    elif alt_noise:
+                        desc = f"Statistically tied with the move played (±{alt_se*100:.1f}% SE)."
+                    elif eff_delta > 0:
+                        desc = f"Gained {eff_delta*100:+.1f}% (±{alt_se*100:.1f}% SE) over the move played."
+                    else:
+                        desc = f"Trailed the move played by {abs(eff_delta)*100:.1f}% (±{alt_se*100:.1f}% SE)."
+
+                    alts_out.append(
+                        AlternativeMove(
+                            id=a_id,
+                            label=a_lbl,
+                            action_type=a_type,
+                            win_prob=alt_wp,
+                            win_prob_delta=eff_delta,
+                            win_prob_se=alt_se if alt_se > 0 else None,
+                            within_noise=alt_noise,
+                            engine_reason=reason,
+                            description=desc,
+                            highlights=a_hl,
+                        )
+                    )
+                alts_out.sort(key=lambda a: a.win_prob_delta, reverse=True)
+                turn_alternatives_by_turn[mt] = alts_out[:3]
+        emit("decisions", 88, "Turn decision review complete")
+    else:
+        # Pure-Python fallback
+        total_turns_n = max(1, len(turn_records))
+        for idx_r, rec in enumerate(turn_records):
+            t_id = rec["turn"]
+            st_end = rec["state_end"]
+            b_end = rec["beliefs_end"]
+            if rec["phase"] == "setup" and t_id in draft_probs:
+                probs = draft_probs[t_id]
+            else:
+                probs = evaluate_win_probs(
+                    st_end,
+                    beliefs=b_end,
+                    rollouts=(8 if rec["phase"] == "main" else 0),
+                    horizon_turns=24,
+                    seed=100 + t_id * 11,
+                )
+            turn_win_probs[t_id] = probs
+            if (
+                rec["phase"] == "main"
+                and rec["active_player"] == pov
+                and t_id in state_after_roll_by_turn
+                and st_end.phase != "game_over"
+            ):
+                turn_alternatives_by_turn[t_id] = evaluate_turn_alternatives(
+                    state_after_roll_by_turn[t_id],
+                    st_end,
+                    probs,
+                    pov,
+                    seed=100 + t_id * 11,
+                    actual_events=rec["t_events"],
+                    beliefs=b_end,
+                )
+            emit("timeline", 40 + int(48 * (idx_r + 1) / total_turns_n), f"Evaluating turn {t_id}...")
+
+    # Assemble Timeline snapshots with continuous deltas anchored to 25% pre-draft
+    timeline: list[TurnSnapshot] = []
+    prev_probs: dict[Color, float] = {c: 0.25 for c in seat_order}
+    for rec in turn_records:
+        t_id = rec["turn"]
+        probs = turn_win_probs[t_id]
+        deltas = {c: round(probs[c] - prev_probs[c], 4) for c in seat_order}
+        prev_probs = probs
         timeline.append(
             TurnSnapshot(
-                turn=turn,
-                phase=phase_for_turn,  # type: ignore[arg-type]
-                active_player=active_player,
-                roll_total=roll_total,
-                board_state=state.board_snapshot(),
-                players_state=players_snap,
+                turn=t_id,
+                phase=rec["phase"],  # type: ignore[arg-type]
+                active_player=rec["active_player"],
+                roll_total=rec["roll_total"],
+                board_state=rec["board_snap"],
+                players_state=rec["players_snap"],
                 win_probs=probs,
                 win_prob_deltas=deltas,
-                events=[e.model_dump() for e in t_events],
-                chat_messages=turn_chat,
-                actual_highlights=actual_highlights,
-                alternatives=alternatives,
+                events=[e.model_dump() for e in rec["t_events"]],
+                chat_messages=rec["turn_chat"],
+                actual_highlights=rec["actual_highlights"],
+                alternatives=turn_alternatives_by_turn.get(t_id, []),
             )
         )
 
-    # Step 3: Dedicated 4-Player Social & Trade Analysis
+    # Step 4: Dedicated 4-Player Social & Trade Analysis (88% -> 97%)
+    emit("social", 88, "Analyzing trades, robber & missed deals...")
     if 0 not in state_by_turn_start:
         state_by_turn_start[0] = GameState(graph, seat_order=seat_order)
         beliefs_by_turn_start[0] = PublicBeliefTracker(seat_order, pov)
 
+    social_playouts_box: list[int] = []
     social = analyze_social_dynamics(
         trace,
         state_by_turn_start=state_by_turn_start,
         beliefs_by_turn_start=beliefs_by_turn_start,
         all_chat=all_chat,
         turn_win_probs=turn_win_probs,
+        progress_cb=make_stage_cb("social", 88, 97, "Analyzing trades & robber"),
+        playouts_out=social_playouts_box,
     )
+    social_playouts = sum(social_playouts_box)
 
-    # Step 4: Dice Luck & Production Stats
+    # Step 5: Dice Luck & Finalize (97% -> 100%)
+    emit("finalize", 97, "Computing dice luck & final grades...")
     luck = compute_dice_luck(trace, graph)
 
-    # Step 5: Tag Key Moments & Generate Concise Coach Notes
     trades_by_turn: dict[int, list] = {}
     for t in social.trades:
         trades_by_turn.setdefault(t.turn, []).append(t)
@@ -250,7 +577,6 @@ def analyze_match(
         m_here = missed_by_turn.get(snap.turn, [])
         r_here = robs_by_turn.get(snap.turn, [])
 
-        # Priority: Leader-feeding / Revenge rob / Placement miss / Smart underdog / Missed trade / Solo swing
         leader_feed = next(
             (t for t in t_here if t.involves_pov and t.classification == "leader_feeding"), None
         )
@@ -294,7 +620,7 @@ def analyze_match(
             key_moments_count += 1
         elif snap.phase == "setup":
             pick = next((p for p in placements if p.turn == snap.turn and p.is_pov), None)
-            if pick and pick.win_prob_delta <= -0.025:
+            if pick and not pick.within_noise and pick.win_prob_delta <= -0.025:
                 snap.key_moment = KeyMomentInfo(
                     category="placement",
                     severity="mistake" if pick.win_prob_delta <= -0.05 else "inaccuracy",
@@ -302,7 +628,11 @@ def analyze_match(
                     win_prob_delta=pick.win_prob_delta,
                 )
                 key_moments_count += 1
-        elif snap.alternatives and snap.alternatives[0].win_prob_delta >= 0.045:
+        elif (
+            snap.alternatives
+            and not snap.alternatives[0].within_noise
+            and snap.alternatives[0].win_prob_delta >= 0.045
+        ):
             best_alt = snap.alternatives[0]
             snap.key_moment = KeyMomentInfo(
                 category="solo",
@@ -322,15 +652,23 @@ def analyze_match(
 
         snap.coach_note = generate_turn_coach_note(snap, name_map, pov, t_here, m_here, r_here)
 
-    # Step 6: Compute Equity-Preserved Accuracy Scores & Grades
+    # Step 6: Compute Equity-Preserved Accuracy Scores & Grades (ignoring within-noise ties)
     pov_picks = [p for p in placements if p.is_pov]
-    avg_place_delta = sum(p.win_prob_delta for p in pov_picks) / len(pov_picks) if pov_picks else 0.0
-    placement_grade = grade_from_delta(avg_place_delta)
+    if pov_picks:
+        effective_pick_deltas = [0.0 if p.within_noise else p.win_prob_delta for p in pov_picks]
+        avg_place_delta = sum(effective_pick_deltas) / len(effective_pick_deltas)
+        all_picks_noise_or_best = all(p.within_noise or p.win_prob_delta >= -0.005 for p in pov_picks)
+        placement_grade = grade_from_delta(avg_place_delta, within_noise=all_picks_noise_or_best)
+    else:
+        placement_grade = grade_from_delta(0.0)
 
-    solo_losses: list[float] = [abs(min(0.0, p.win_prob_delta)) for p in pov_picks]
+    solo_losses: list[float] = [
+        0.0 if p.within_noise else abs(min(0.0, p.win_prob_delta)) for p in pov_picks
+    ]
     for s in timeline:
         if s.phase == "main" and s.active_player == pov and s.alternatives:
-            solo_losses.append(max(0.0, s.alternatives[0].win_prob_delta))
+            top_a = s.alternatives[0]
+            solo_losses.append(0.0 if top_a.within_noise else max(0.0, top_a.win_prob_delta))
     mean_solo_loss = sum(solo_losses) / max(1, len(solo_losses))
     solo_score = int(max(0, min(100, round(100.0 * math.exp(-7.5 * mean_solo_loss)))))
 
@@ -413,6 +751,10 @@ def analyze_match(
 
     pov_account = (trace.pov_account or name_map.get(pov) or pov).strip()
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    total_playouts = opening_playouts + timeline_playouts + decision_playouts + social_playouts
+    engine_ver = "2.0-cae" if cae is not None else "2.0-py"
+
+    emit("finalize", 100, "Analysis complete")
 
     return ReviewReport(
         match_meta=MatchMeta(
@@ -426,6 +768,8 @@ def analyze_match(
             analysis_ms=elapsed_ms,
             coach_mode=coach_mode,
             capture_warning=capture_warning,
+            engine_version=engine_ver,
+            playouts_total=total_playouts,
         ),
         geometry=geometry,
         summary=MatchSummary(

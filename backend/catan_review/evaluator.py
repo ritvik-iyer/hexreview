@@ -85,6 +85,23 @@ def _has_road_connected_open_spot(state: GameState, color: Color) -> bool:
     return False
 
 
+def playout_scale() -> float:
+    """Optional playout scaling via HEXREVIEW_PLAYOUT_SCALE (default 1.0 = full Deep mode)."""
+    import os
+
+    raw = os.environ.get("HEXREVIEW_PLAYOUT_SCALE", "").strip()
+    if not raw:
+        return 1.0
+    try:
+        return max(0.08, min(4.0, float(raw)))
+    except ValueError:
+        return 1.0
+
+
+def _scaled_playouts(base: int, minimum: int = 8) -> int:
+    return max(minimum, int(round(base * playout_scale())))
+
+
 def _rolls_per_vp(
     state: GameState,
     color: Color,
@@ -92,13 +109,15 @@ def _rolls_per_vp(
     mu: dict[Resource, float],
     rates: dict[Resource, int],
     vp_prob: float,
+    *,
+    include_one_time_bonuses: bool = True,
 ) -> float:
-    """Expected rolls required to earn 1 VP across actually legal build/bonus paths."""
+    """Expected rolls required to earn 1 recurring VP (and optionally one-time 2-VP bonuses)."""
     p = state.players[color]
     candidates: list[float] = []
 
     if p.settlements and len(p.cities) < MAX_CITIES:
-        candidates.append(_expected_rolls_for_cost(BUILD_COSTS["city"], hand, mu, rates) / 1.0)
+        candidates.append(_expected_rolls_for_cost(BUILD_COSTS["city"], hand, mu, rates))
 
     has_open = _has_road_connected_open_spot(state, color)
     if has_open:
@@ -110,54 +129,52 @@ def _rolls_per_vp(
         }
         candidates.append(_expected_rolls_for_cost(road_settle_cost, hand, mu, rates))
 
-    # Development card path priced using exact remaining conditional VP card probability
     if state.dev_deck_remaining > 0 and vp_prob > 0.01:
         dev_rolls = _expected_rolls_for_cost(BUILD_COSTS["dev_card"], hand, mu, rates)
-        # Expected VP per dev card accounts for direct VP cards plus knight/power-card value
-        expected_vp_per_dev = min(0.65, vp_prob + 0.14)
+        expected_vp_per_dev = min(0.50, vp_prob + 0.08)
         candidates.append(dev_rolls / expected_vp_per_dev)
 
-    # 2-VP Longest Road bonus path
-    if state.longest_road_owner != color and len(p.roads) < MAX_ROADS:
-        target_lr = max(5, state.longest_road_best + 1)
-        roads_needed = target_lr - p.longest_road_len
-        if roads_needed <= 4:
-            free_avail = p.free_roads_remaining + p.dev_cards_known.get("road_building", 0) * 2
-            paid_roads = max(0, roads_needed - free_avail)
-            lr_cost = {r: n * paid_roads for r, n in BUILD_COSTS["road"].items()}
-            candidates.append(_expected_rolls_for_cost(lr_cost, hand, mu, rates) / 2.0)
+    if include_one_time_bonuses:
+        # One-time 2-VP Longest Road bonus (never used as steady-state recurring VP!)
+        if state.longest_road_owner != color and len(p.roads) < MAX_ROADS:
+            target_lr = max(5, state.longest_road_best + 1)
+            roads_needed = target_lr - p.longest_road_len
+            if 0 < roads_needed <= 4 and len(p.roads) + roads_needed <= MAX_ROADS:
+                free_avail = p.free_roads_remaining + p.dev_cards_known.get("road_building", 0) * 2
+                paid_roads = max(0, roads_needed - free_avail)
+                lr_cost = {r: n * paid_roads for r, n in BUILD_COSTS["road"].items()}
+                candidates.append(max(2.0, _expected_rolls_for_cost(lr_cost, hand, mu, rates)) / 2.0)
 
-    # 2-VP Largest Army bonus path
-    if state.largest_army_owner != color and (state.dev_deck_remaining > 0 or p.dev_cards_total > 0):
-        target_la = max(3, state.largest_army_best + 1)
-        knights_needed = target_la - p.knights_played
-        if knights_needed <= 3:
-            known_k = p.dev_cards_known.get("knight", 0)
-            buy_k = max(0, knights_needed - known_k)
-            if buy_k == 0:
-                candidates.append(0.5)  # 1-turn tempo to reveal knight
-            else:
-                # Probability an unrevealed dev is a knight (~0.56 initially)
-                unrevealed = state.dev_deck_remaining + sum(
-                    max(0, pl.dev_cards_total - sum(pl.dev_cards_known.values()))
-                    for pl in state.players.values()
-                )
-                p_knight = (
-                    max(0.20, state.dev_deck_counts.get("knight", 0) / float(unrevealed))
-                    if unrevealed > 0
-                    else 0.0
-                )
-                if p_knight > 0:
-                    la_rolls = (_expected_rolls_for_cost(BUILD_COSTS["dev_card"], hand, mu, rates) * buy_k) / p_knight
-                    candidates.append(la_rolls / 2.0)
+        # One-time 2-VP Largest Army bonus (never used as steady-state recurring VP!)
+        if state.largest_army_owner != color and (state.dev_deck_remaining > 0 or p.dev_cards_total > 0):
+            target_la = max(3, state.largest_army_best + 1)
+            knights_needed = target_la - p.knights_played
+            if 0 < knights_needed <= 3:
+                known_k = p.dev_cards_known.get("knight", 0)
+                buy_k = max(0, knights_needed - known_k)
+                if buy_k == 0:
+                    candidates.append(max(1.5, float(knights_needed)) / 2.0)
+                else:
+                    unrevealed = state.dev_deck_remaining + sum(
+                        max(0, pl.dev_cards_total - sum(pl.dev_cards_known.values()))
+                        for pl in state.players.values()
+                    )
+                    p_knight = (
+                        max(0.20, state.dev_deck_counts.get("knight", 0) / float(unrevealed))
+                        if unrevealed > 0
+                        else 0.0
+                    )
+                    if p_knight > 0:
+                        la_rolls = (_expected_rolls_for_cost(BUILD_COSTS["dev_card"], hand, mu, rates) * buy_k) / p_knight
+                        candidates.append(max(2.0, la_rolls) / 2.0)
 
     if not candidates:
         return 60.0
-    return max(0.05, min(candidates))
+    return max(0.5, min(candidates))
 
 
 def expected_turns_to_win(state: GameState, color: Color) -> float:
-    """First-principles physics-based expected turns (rounds) remaining for `color` to reach 10 VP."""
+    """Finite-cap expected player-turns remaining for `color` to reach 10 VP (fallback estimator)."""
     if state.winner == color:
         return 0.0
     if state.winner is not None:
@@ -174,35 +191,37 @@ def expected_turns_to_win(state: GameState, color: Color) -> float:
     n_seats = len(state.seat_order)
     k = (state.seat_order.index(color) - state.seat_order.index(state.active_player)) % n_seats
 
-    # Exact 2d6 7-out probability before player's next turn scales exposed >7-card hands
     hand = p.hand
     tot_cards = p.total_cards
     if tot_cards > 7 and k > 0:
         p7 = 1.0 - (30.0 / 36.0) ** k
         retain = max(0.5, 1.0 - p7 * (tot_cards // 2) / float(tot_cards))
-        eff_hand: dict[Resource, float] = {r: hand[r] * retain for r in RESOURCES}
-        # Round conservatively only for exact integer math helper
-        adj_hand: dict[Resource, int] = {r: int(round(eff_hand[r])) for r in RESOURCES}
+        adj_hand: dict[Resource, int] = {r: int(round(hand[r] * retain)) for r in RESOURCES}
     else:
         adj_hand = hand
 
-    # Reflect robber production denial while avoiding divide-by-zero if all pips are blocked
     mu_live = state.effective_production_rates(color, include_robber=True)
     mu_full = state.effective_production_rates(color, include_robber=False)
     mu = {r: 0.85 * mu_live[r] + 0.15 * mu_full[r] for r in RESOURCES}
     rates = {r: p.maritime_rate(r) for r in RESOURCES}
 
-    first_vp_rolls = _rolls_per_vp(state, color, adj_hand, mu, rates, vp_prob)
+    # Recurring VP pace strictly excludes one-time Longest Road / Largest Army bonuses
     empty_hand: dict[Resource, int] = {r: 0 for r in RESOURCES}
-    steady_rolls = _rolls_per_vp(state, color, empty_hand, mu, rates, vp_prob)
+    first_vp_rolls = _rolls_per_vp(state, color, adj_hand, mu, rates, vp_prob, include_one_time_bonuses=False)
+    steady_rolls = _rolls_per_vp(state, color, empty_hand, mu, rates, vp_prob, include_one_time_bonuses=False)
 
-    # First VP can use current hand; subsequent VP accrue at steady-state rate
+    # Optionally credit AT MOST ONE 2-VP bonus (LR or LA) once, never repeatedly
+    one_time_rolls = _rolls_per_vp(state, color, adj_hand, mu, rates, vp_prob, include_one_time_bonuses=True)
     if vp_needed <= 1.0:
-        total_rolls = vp_needed * first_vp_rolls
+        total_rolls = vp_needed * min(first_vp_rolls, one_time_rolls)
+    elif vp_needed <= 2.0 and one_time_rolls < first_vp_rolls:
+        total_rolls = vp_needed * one_time_rolls
+    elif one_time_rolls < steady_rolls:
+        # Take the one-time 2-VP bonus once, then pay recurring steady_rolls for remaining VP
+        total_rolls = 2.0 * one_time_rolls + max(0.0, vp_needed - 2.0) * steady_rolls
     else:
         total_rolls = first_vp_rolls + (vp_needed - 1.0) * steady_rolls
 
-    # Convert dice rolls into player-turn units with exact turn-order offset
     total_turns = (total_rolls / float(max(1, n_seats))) + 0.5 * (k / float(max(1, n_seats)))
     return max(0.05, min(500.0, total_turns))
 
@@ -399,7 +418,7 @@ def _steal_weighted_random(state: GameState, thief: Color, victim: Color, rng: r
     return res
 
 
-def _rollout_turn(state: GameState, rng: random.Random) -> None:
+def _rollout_turn(state: GameState, rng: random.Random, *, skip_roll: bool = False) -> None:
     """Execute one deterministic, coin-flip-free main-phase rollout turn."""
     actor = state.active_player
     p = state.players[actor]
@@ -467,19 +486,20 @@ def _rollout_turn(state: GameState, rng: random.Random) -> None:
                     state.players[c].hand[best_res] = 0
             p.hand[best_res] += gained
 
-    # Roll 2d6
-    roll = rng.choice(DICE_OUTCOMES)
-    if roll == 7:
-        for c in state.seat_order:
-            _smart_discard(state, c)
-        best_t = _pick_robber_target(state, actor)
-        if best_t is not None:
-            hid, vic = best_t
-            state.robber_hex = hid
-            if vic is not None:
-                _steal_weighted_random(state, actor, vic, rng)
-    else:
-        state.distribute_roll(roll)
+    # Roll 2d6 (skipped when finishing an already-rolled main phase)
+    if not skip_roll:
+        roll = rng.choice(DICE_OUTCOMES)
+        if roll == 7:
+            for c in state.seat_order:
+                _smart_discard(state, c)
+            best_t = _pick_robber_target(state, actor)
+            if best_t is not None:
+                hid, vic = best_t
+                state.robber_hex = hid
+                if vic is not None:
+                    _steal_weighted_random(state, actor, vic, rng)
+        else:
+            state.distribute_roll(roll)
 
     # Deterministic build & exact maritime conversion loop (up to 3 actions)
     for _ in range(3):
@@ -582,7 +602,13 @@ def evaluate_win_probs(
         for c, h in belief_hands.items():
             base_state.players[c].hand = h.copy()
 
-    if rollouts <= 0 or state.phase == "setup":
+    if state.phase == "setup":
+        picks_done = sum(base_state.setup_settlements_placed.values())
+        if picks_done < 2 * len(base_state.seat_order):
+            _complete_snake_draft(base_state, base_state.seat_order, picks_done)
+        if rollouts <= 0:
+            return analytical_win_probs(base_state)
+    elif rollouts <= 0:
         return analytical_win_probs(base_state)
 
     accum: dict[Color, float] = {c: 0.0 for c in base_state.seat_order}
@@ -615,19 +641,27 @@ def evaluate_win_probs(
     return normalized
 
 
-def grade_from_delta(delta: float) -> str:
-    """Map actual - best win probability delta to letter grade."""
-    if delta >= -0.008:
+def grade_from_delta(
+    delta: float,
+    *,
+    se: Optional[float] = None,
+    within_noise: bool = False,
+    played_is_best: bool = False,
+) -> str:
+    """Map actual - best win probability delta to letter grade with statistical noise protection."""
+    if played_is_best or delta >= -0.008:
         return "A+"
-    if delta >= -0.020:
+    if within_noise or (se is not None and se > 0 and abs(delta) < 1.96 * se):
+        return "A+" if delta >= -0.015 else "A"
+    if delta >= -0.025:
         return "A"
-    if delta >= -0.036:
+    if delta >= -0.045:
         return "B+"
-    if delta >= -0.055:
+    if delta >= -0.070:
         return "B"
-    if delta >= -0.080:
+    if delta >= -0.105:
         return "C"
-    if delta >= -0.115:
+    if delta >= -0.150:
         return "D"
     return "F"
 
@@ -730,14 +764,245 @@ def _complete_snake_draft(sim: GameState, seat_order: list[Color], picks_done: i
     sim.active_player = seat_order[0]
 
 
-def grade_opening_placements(trace: MatchTrace, graph: BoardGraph) -> list[PlacementGrade]:
-    """Evaluate all 8 snake-draft placements using unified CRN post-draft simulation."""
+def _vertex_board_facts(graph: BoardGraph, vid: int) -> tuple[int, list[str], Optional[str], str]:
+    """Pure factual board metadata for a vertex (no heuristic scoring)."""
+    pips_total = 0
+    res_set: set[str] = set()
+    for hid in graph.vertex_to_hexes[vid]:
+        h = graph.hex_by_id[hid]
+        if h.terrain == "desert" or h.number is None:
+            continue
+        pips_total += hex_pips(h.number)
+        res_set.add(h.terrain)
+    resources = sorted(res_set)
+    port = graph.port_by_vertex.get(vid)
+    parts: list[str] = []
+    if port == "3:1":
+        parts.append("3:1 port")
+    elif port is not None:
+        parts.append(f"2:1 {port} port")
+    if len(resources) == 3:
+        parts.append("3-resource spot")
+    elif resources:
+        parts.append("/".join(resources))
+    reason = ", ".join(parts) if parts else "coastal spot"
+    return pips_total, resources, port, reason
+
+
+def grade_opening_placements_with_timeline(
+    trace: MatchTrace,
+    graph: BoardGraph,
+    progress_cb: Optional[object] = None,
+) -> tuple[list[PlacementGrade], dict[int, dict[Color, float]], int]:
+    """Evaluate all 8 snake-draft placements via CAE Deep-mode Successive Halving (or Python fallback).
+
+    Returns `(grades, draft_timeline_win_probs_by_turn, total_playouts)`.
+    """
+    from .cae_adapter import board_to_cae_json, build_cae_state_and_known, get_cae_engine
+
     seat_order = [p.color for p in sorted(trace.players, key=lambda x: x.seat_index)]
     state = GameState(graph, seat_order=seat_order)
-    grades: list[PlacementGrade] = []
-    pick_index = 0
-
     events = trace.events
+
+    cae = get_cae_engine()
+    if cae is not None:
+        topo = cae.topology_map(graph)
+        board_j = board_to_cae_json(graph, topo)
+        picks_req: list[dict] = []
+        pick_meta: list[dict] = []
+        full_snake = [0, 1, 2, 3, 3, 2, 1, 0]
+        seat_idx = {c: idx for idx, c in enumerate(seat_order)}
+
+        pick_index = 0
+        i = 0
+        while i < len(events):
+            ev = events[i]
+            if ev.type == "setup_settlement":
+                actor = ev.actor
+                chosen_v = ev.vertex_id
+                round_num = ev.round_num
+                chosen_road = -1
+                if i + 1 < len(events) and events[i + 1].type == "setup_road" and events[i + 1].actor == actor:
+                    chosen_road = events[i + 1].edge_id
+
+                # Exact remaining snake queue starting from this actor
+                rem_queue = full_snake[pick_index:] if pick_index < len(full_snake) else [seat_idx[actor]]
+                if rem_queue and rem_queue[0] != seat_idx[actor]:
+                    rem_queue = [seat_idx[actor]] + rem_queue[1:]
+                snap, _ = build_cae_state_and_known(
+                    state,
+                    None,
+                    trace.pov_color,
+                    topo,
+                    {},
+                    phase="setup",
+                    setup_queue_remaining=rem_queue,
+                    setup_waiting_for_road=False,
+                    active_seat_override=seat_idx[actor],
+                )
+                picks_req.append(
+                    {
+                        "pick_index": pick_index,
+                        "before_state": snap,
+                        "played_node": topo.hr_to_cae_node[chosen_v],
+                        "played_edge": topo.hr_to_cae_edge[chosen_road] if chosen_road in topo.hr_to_cae_edge else -1,
+                    }
+                )
+                pick_meta.append(
+                    {
+                        "pick_index": pick_index,
+                        "round_num": round_num,
+                        "turn": ev.turn,
+                        "actor": actor,
+                        "chosen_v": chosen_v,
+                        "chosen_road": chosen_road,
+                    }
+                )
+                pick_index += 1
+
+            if ev.type in ("setup_settlement", "setup_road"):
+                state.apply_event(ev, strict=False)
+            elif ev.type == "roll_dice":
+                break
+            i += 1
+
+        if not picks_req:
+            return [], {}, 0
+
+        cae_results = cae.review_opening(
+            {
+                "board": board_j,
+                "picks": picks_req,
+                "first_playouts": _scaled_playouts(48, minimum=16),
+                "finalists": 4,
+                "confirm_playouts": _scaled_playouts(600, minimum=80),
+                "road_playouts": _scaled_playouts(400, minimum=60),
+                "seed": 101,
+            },
+            progress_cb=progress_cb,  # type: ignore[arg-type]
+        )
+
+        grades: list[PlacementGrade] = []
+        draft_probs: dict[int, dict[Color, float]] = {}
+        total_playouts = 0
+
+        for meta, res in zip(pick_meta, cae_results):
+            if isinstance(res.get("error"), str) or "played_win_prob" not in res:
+                continue
+            actor: Color = meta["actor"]
+            chosen_v: int = meta["chosen_v"]
+            chosen_road: int = meta["chosen_road"]
+            pips, resources, _, _ = _vertex_board_facts(graph, chosen_v)
+
+            played_wp = float(res["played_win_prob"])
+            best_wp = float(res["best_win_prob"])
+            actual_delta = round(played_wp - best_wp, 4)
+            se = round(float(res.get("error", 0.0)), 4)
+            played_is_best = bool(res.get("played_is_best", False)) or (actual_delta >= 0.0)
+            within_noise = False if played_is_best else bool(res.get("within_noise", False))
+            if played_is_best:
+                actual_delta = 0.0
+            total_playouts += int(res.get("playouts", 0))
+
+            raw_tl = res.get("timeline_win_probs") or [0.25] * len(seat_order)
+            tl_map = {c: round(float(raw_tl[idx]), 6) for idx, c in enumerate(seat_order)}
+            drift = round(1.0 - sum(tl_map.values()), 6)
+            if drift != 0.0:
+                lead = max(tl_map, key=lambda c: tl_map[c])
+                tl_map[lead] = round(tl_map[lead] + drift, 6)
+            draft_probs[int(meta["turn"])] = tl_map
+
+            rc = res.get("road_check") or {}
+            best_road_hr: Optional[int] = None
+            road_note: Optional[str] = None
+            if rc.get("best_edge", -1) in topo.cae_to_hr_edge:
+                best_road_hr = topo.cae_to_hr_edge[int(rc["best_edge"])]
+                if chosen_road < 0:
+                    chosen_road = best_road_hr
+                r_loss = float(rc.get("loss", 0.0))
+                r_err = float(rc.get("error", 0.0))
+                r_noise = bool(rc.get("within_noise", True))
+                if not r_noise and best_road_hr != chosen_road and r_loss >= 0.02:
+                    road_note = (
+                        f"Road direction: E{best_road_hr} gained +{r_loss*100:.1f}% (±{r_err*100:.1f}% SE) "
+                        f"over E{chosen_road} in paired playouts."
+                    )
+
+            top_alts: list[PlacementCandidate] = []
+            for alt in res.get("top_alternatives", []):
+                c_node = int(alt["node"])
+                if c_node not in topo.cae_to_hr_node:
+                    continue
+                vid = topo.cae_to_hr_node[c_node]
+                c_edge = int(alt.get("road_edge", -1))
+                reid = topo.cae_to_hr_edge[c_edge] if c_edge in topo.cae_to_hr_edge else (
+                    chosen_road if vid == chosen_v else (graph.vertex_to_edges[vid][0] if graph.vertex_to_edges[vid] else 0)
+                )
+                a_pips, a_res, a_port, a_reason = _vertex_board_facts(graph, vid)
+                alt_p = float(alt["win_prob"])
+                top_alts.append(
+                    PlacementCandidate(
+                        vertex_id=vid,
+                        road_edge_id=reid,
+                        score=round(alt_p * 100.0, 1),
+                        win_prob=round(alt_p, 4),
+                        win_prob_delta=round(alt_p - played_wp, 4),
+                        pips=a_pips,
+                        resources=a_res,
+                        port_type=a_port,  # type: ignore[arg-type]
+                        reason=a_reason,
+                    )
+                )
+
+            best_node_hr = topo.cae_to_hr_node.get(int(res["best_node"]), chosen_v)
+            best_pips, _, _, _ = _vertex_board_facts(graph, best_node_hr)
+            letter = grade_from_delta(actual_delta, se=se, within_noise=within_noise, played_is_best=played_is_best)
+
+            if played_is_best:
+                note = f"Engine top pick: V{chosen_v} ({pips} pips) at {played_wp*100:.1f}% confirmed win rate."
+            elif within_noise:
+                note = (
+                    f"Played V{chosen_v} ({pips} pips) at {played_wp*100:.1f}% — statistically tied with "
+                    f"engine top pick V{best_node_hr} ({best_wp*100:.1f}%, ±{se*100:.1f}% SE)."
+                )
+            else:
+                note = (
+                    f"Played V{chosen_v} ({pips} pips) at {played_wp*100:.1f}% win rate. "
+                    f"Engine preferred V{best_node_hr} ({best_pips} pips) at {best_wp*100:.1f}% "
+                    f"(+{abs(actual_delta)*100:.1f}% ± {se*100:.1f}% SE)."
+                )
+            if road_note:
+                note = f"{note} {road_note}"
+
+            grades.append(
+                PlacementGrade(
+                    pick_index=int(meta["pick_index"]),
+                    round_num=int(meta["round_num"]),
+                    turn=int(meta["turn"]),
+                    player=actor,
+                    vertex_id=chosen_v,
+                    road_edge_id=max(0, chosen_road),
+                    is_pov=(actor == trace.pov_color),
+                    grade=letter,
+                    score=round(played_wp * 100.0, 1),
+                    win_prob=round(played_wp, 4),
+                    win_prob_delta=actual_delta,
+                    win_prob_se=se,
+                    within_noise=within_noise,
+                    best_road_edge_id=best_road_hr,
+                    road_note=road_note,
+                    pips=pips,
+                    resources=resources,
+                    top_alternatives=top_alts[:3],
+                    note=note,
+                )
+            )
+        return grades, draft_probs, total_playouts
+
+    # --- Pure-Python fallback (only when native C++20 engine is unavailable or disabled) ---
+    grades = []
+    draft_probs = {}
+    pick_index = 0
     i = 0
     while i < len(events):
         ev = events[i]
@@ -749,19 +1014,18 @@ def grade_opening_placements(trace: MatchTrace, graph: BoardGraph) -> list[Place
             if i + 1 < len(events) and events[i + 1].type == "setup_road" and events[i + 1].actor == actor:
                 chosen_road = events[i + 1].edge_id
 
-            # Pre-rank all legal open vertices with objective probability metrics
             meta_by_vid: dict[int, tuple[float, int, list[str], Optional[str], str]] = {}
             for vid in state.legal_setup_settlements():
                 meta_by_vid[vid] = _objective_spot_metrics(state, actor, vid, round_num)
             ranked_vids = sorted(meta_by_vid.keys(), key=lambda v: meta_by_vid[v][0], reverse=True)
 
-            # Evaluate top 4 candidates plus actual chosen vertex under identical CRN seeds
             cand_vids = list(ranked_vids[:4])
             if chosen_v not in cand_vids and chosen_v in meta_by_vid:
                 cand_vids.append(chosen_v)
 
             seed = 700 + pick_index * 31
             sim_probs: dict[int, float] = {}
+            sim_full_probs: dict[int, dict[Color, float]] = {}
             cand_roads: dict[int, int] = {}
             for vid in cand_vids:
                 sim = state.clone()
@@ -786,18 +1050,20 @@ def grade_opening_placements(trace: MatchTrace, graph: BoardGraph) -> list[Place
                 _complete_snake_draft(sim, seat_order, pick_index + 1)
                 probs = evaluate_win_probs(sim, rollouts=8, horizon_turns=28, seed=seed)
                 sim_probs[vid] = probs[actor]
+                sim_full_probs[vid] = probs
 
             cand_vids.sort(key=lambda v: sim_probs[v], reverse=True)
             best_v = cand_vids[0]
             best_p = sim_probs[best_v]
             actual_p = sim_probs.get(chosen_v, best_p)
             actual_delta = round(actual_p - best_p, 4)
+            draft_probs[ev.turn] = sim_full_probs.get(chosen_v, sim_full_probs[best_v])
 
             actual_sc, actual_pips, actual_res, _, actual_reason = meta_by_vid.get(
                 chosen_v, (0.0, 0, [], None, "placed vertex")
             )
 
-            top_alts: list[PlacementCandidate] = []
+            top_alts = []
             for vid in cand_vids[:3]:
                 sc, pips, res, port, reason = meta_by_vid[vid]
                 alt_p = sim_probs[vid]
@@ -860,6 +1126,12 @@ def grade_opening_placements(trace: MatchTrace, graph: BoardGraph) -> list[Place
             break
         i += 1
 
+    return grades, draft_probs, 0
+
+
+def grade_opening_placements(trace: MatchTrace, graph: BoardGraph) -> list[PlacementGrade]:
+    """Evaluate all 8 snake-draft placements."""
+    grades, _, _ = grade_opening_placements_with_timeline(trace, graph)
     return grades
 
 
@@ -872,7 +1144,7 @@ def evaluate_turn_alternatives(
     actual_events: Optional[list] = None,
     beliefs: Optional["PublicBeliefTracker"] = None,
 ) -> list[AlternativeMove]:
-    """Enumerate strong build/buy alternatives for POV's turn and score via Bayesian CRN."""
+    """Fallback pure-Python turn alternative enumerator (fixed end_turn phase parity)."""
     if state_before_actions.phase != "main":
         return []
 
@@ -966,7 +1238,10 @@ def evaluate_turn_alternatives(
         sim = state_before_actions.clone()
         if action_dict["kind"] != "hold":
             sim.apply_action_dict(pov_color, action_dict, strict=False)
-        probs = evaluate_win_probs(sim, beliefs=beliefs, rollouts=6, horizon_turns=24, seed=seed)
+        # End POV's turn to match `state_after_turn` (prevents free-extra-turn bug!)
+        if sim.phase != "game_over" and sim.active_player == pov_color:
+            sim.apply_action_dict(pov_color, {"kind": "end_turn"}, strict=False)
+        probs = evaluate_win_probs(sim, beliefs=beliefs, rollouts=8, horizon_turns=24, seed=seed)
         alt_p = probs[pov_color]
         delta = round(alt_p - base_p, 4)
         desc = _describe_alt(action_dict, sim, pov_color)

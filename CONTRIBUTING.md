@@ -8,12 +8,12 @@ HexReview is a post-game tool. Anything that helps someone while a game is in pr
 
 ## Setup
 
-You'll need Python 3.11+, Node 22.6+, and Chrome.
+You'll need Python 3.11+, Node 22.6+, a C++20 compiler (Xcode Command Line Tools on macOS or `g++` on Linux), and Chrome.
 
 ```bash
 git clone https://github.com/ritvik-iyer/hexreview.git
 cd hexreview
-make install   # backend venv, web and extension deps, builds extension/dist/
+make install   # backend venv, compiles native C++20 engine, web + extension deps & build
 make start     # backend on :8000, web app on :5173
 ```
 
@@ -28,20 +28,22 @@ Colonist.io tab
        colonist_adapter.py   raw capture → MatchTrace
        board.py, engine.py   4-player rules simulator
        beliefs.py            what each player could know about the others' hands
-       evaluator.py          rollouts, win probability, placement grades
-       social.py             trades and robber decisions
+       cae_bridge.cpp        multi-threaded C++20 bridge to vendored catan-analysis-engine
+       cae_adapter.py        verified 19/54/72 topology map & ctypes bindings
+       evaluator.py          opening draft, win probability, dice luck
+       social.py             paired-playout trades, robber targeting, missed deals
        coach.py              LLM coach, with an engine-only fallback
        storage.py            SQLite (data/catan_review.db)
   → web/               React + Vite review app
 ```
 
-The Python package and database are still named `catan_review` from before the rename. That's on purpose, so existing installs keep working. For details on how the simulator, belief tracking, and rollouts work, see [docs/engine.md](docs/engine.md).
+The Python package and database are still named `catan_review` from before the rename. That's on purpose, so existing installs keep working. For details on how the simulator, belief tracking, and playouts work, see [docs/engine.md](docs/engine.md).
 
 ## Before you open a PR
 
 Run `make test`. It checks that the version numbers agree, runs the backend tests, runs the extension tests, typecheck and build, and lints and builds the web app. Web lint should stay at zero warnings.
 
-Other handy targets: `make lint`, `make reset-db` (deletes your local database), `make fresh-install`, and `make package-extension` (zips the extension for a release).
+Other handy targets: `make build-engine` (recompile the C++20 engine), `make lint`, `make reset-db` (deletes your local database), `make fresh-install`, and `make package-extension` (zips the extension for a release).
 
 If you're cutting a release, bump the version in all 7 places `scripts/check_versions.py` looks at and add an entry to `CHANGELOG.md`.
 

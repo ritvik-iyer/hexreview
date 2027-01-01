@@ -1,4 +1,4 @@
-import type { AccountSummary, CoachResponse, MatchListItem, ReviewReport } from "./types";
+import type { AccountSummary, AnalysisProgress, CoachResponse, MatchListItem, ReviewReport } from "./types";
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? "";
 
@@ -26,6 +26,8 @@ export const PLAYER_TEXT_COLORS: Record<string, string> = {
 export async function getHealth(): Promise<{
   status: string;
   storage?: string;
+  engine_version?: string;
+  engine_elites?: number;
   coach_mode: string;
   llm_provider: string;
   llm_model?: string | null;
@@ -34,6 +36,12 @@ export async function getHealth(): Promise<{
 }> {
   const r = await fetch(`${API_BASE}/api/health`);
   if (!r.ok) throw new Error(`Health check failed (${r.status})`);
+  return r.json();
+}
+
+export async function getAnalysisProgress(): Promise<AnalysisProgress> {
+  const r = await fetch(`${API_BASE}/api/analysis/progress`);
+  if (!r.ok) return { active: false };
   return r.json();
 }
 
@@ -67,6 +75,87 @@ export async function loadDemoMatch(): Promise<ReviewReport> {
     throw new Error(err.detail ?? `Failed to load sample match (${r.status})`);
   }
   return r.json();
+}
+
+async function readAnalysisStream(
+  url: string,
+  onProgress: (p: AnalysisProgress) => void
+): Promise<ReviewReport> {
+  const r = await fetch(url, {
+    method: "POST",
+    headers: { Accept: "text/event-stream" },
+  });
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({ detail: `HTTP ${r.status}` }));
+    throw new Error(err.detail ?? `Analysis failed (${r.status})`);
+  }
+  if (!r.body) {
+    throw new Error("Streaming response body unavailable");
+  }
+
+  const reader = r.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let finalReport: ReviewReport | null = null;
+  let streamError: string | null = null;
+
+  const processLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line.startsWith("data:")) return;
+    const payloadStr = line.slice(5).trim();
+    if (!payloadStr) return;
+    let ev: Record<string, unknown>;
+    try {
+      ev = JSON.parse(payloadStr) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (ev.type === "progress") {
+      onProgress({
+        active: true,
+        stage: typeof ev.stage === "string" ? ev.stage : "opening",
+        percent: typeof ev.percent === "number" ? ev.percent : 0,
+        message: typeof ev.message === "string" ? ev.message : "Analyzing...",
+        elapsed_ms: typeof ev.elapsed_ms === "number" ? ev.elapsed_ms : 0,
+      });
+    } else if (ev.type === "complete" && ev.report) {
+      finalReport = ev.report as ReviewReport;
+    } else if (ev.type === "error") {
+      streamError = typeof ev.detail === "string" ? ev.detail : "Analysis failed";
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? "";
+    for (const line of lines) processLine(line);
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    for (const line of buffer.split(/\r?\n/)) processLine(line);
+  }
+  if (streamError) throw new Error(streamError);
+  if (!finalReport) throw new Error("Analysis stream ended before completing");
+  return finalReport;
+}
+
+export async function loadDemoMatchStream(
+  onProgress: (p: AnalysisProgress) => void
+): Promise<ReviewReport> {
+  return readAnalysisStream(`${API_BASE}/api/matches/demo/stream`, onProgress);
+}
+
+export async function reanalyzeMatchStream(
+  matchId: string,
+  onProgress: (p: AnalysisProgress) => void
+): Promise<ReviewReport> {
+  return readAnalysisStream(
+    `${API_BASE}/api/matches/${encodeURIComponent(matchId)}/reanalyze/stream`,
+    onProgress
+  );
 }
 
 export async function updateMatchMeta(

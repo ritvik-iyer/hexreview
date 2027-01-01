@@ -1,8 +1,12 @@
-.PHONY: install fresh-install reset-db start stop dev-backend dev-web build-extension package-extension generate-fixture lint check-versions test
+.PHONY: install fresh-install build-engine reset-db start stop dev-backend dev-web build-extension package-extension generate-fixture lint check-versions test
 
 PYTHON ?= backend/.venv/bin/python
-PYTEST ?= backend/.venv/bin/pytest
-UVICORN ?= backend/.venv/bin/uvicorn
+PYTEST ?= $(PYTHON) -m pytest
+UVICORN ?= $(PYTHON) -m uvicorn
+
+build-engine:
+	@echo "Compiling native C++20 Catan analysis engine..."
+	$(PYTHON) backend/scripts/build_engine.py
 
 install:
 	@echo "Setting up Python backend venv..."
@@ -15,6 +19,7 @@ install:
 	else \
 		python3 -m venv --clear backend/.venv && backend/.venv/bin/pip install -e "backend[dev]"; \
 	fi
+	$(MAKE) build-engine
 	@echo "Installing web dependencies..."
 	npm --prefix web install
 	@echo "Installing extension dependencies and building extension/dist/..."
@@ -23,7 +28,7 @@ install:
 
 fresh-install:
 	@echo "Removing previous virtualenvs, node_modules, build artifacts, and local database..."
-	rm -rf backend/.venv backend/*.egg-info web/node_modules web/dist extension/node_modules extension/dist data dist
+	rm -rf backend/.venv backend/*.egg-info backend/catan_review/_cae_engine.* web/node_modules web/dist extension/node_modules extension/dist data dist
 	$(MAKE) install
 
 reset-db:

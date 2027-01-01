@@ -326,6 +326,9 @@ class AlternativeMove(BaseModel):
     description: str
     win_prob: float
     win_prob_delta: float  # alternative - actual
+    win_prob_se: Optional[float] = None
+    within_noise: bool = False
+    engine_reason: Optional[str] = None
     highlights: list[HighlightTarget] = Field(default_factory=list)
 
 
@@ -386,6 +389,10 @@ class PlacementGrade(BaseModel):
     score: float
     win_prob: float
     win_prob_delta: float  # actual - best
+    win_prob_se: Optional[float] = None
+    within_noise: bool = False
+    best_road_edge_id: Optional[int] = None
+    road_note: Optional[str] = None
     pips: int
     resources: list[str]
     top_alternatives: list[PlacementCandidate]
@@ -412,6 +419,7 @@ class TradeAnalysis(BaseModel):
     is_on_pov_turn: bool
     involves_pov: bool
     win_prob_delta: dict[Color, float]
+    win_prob_se: Optional[float] = None
     classification: TradeClass
     scarcity_note: Optional[str] = None
     explanation: str
@@ -439,6 +447,7 @@ class RobberAnalysis(BaseModel):
     optimal_hex: int
     optimal_victim: Optional[Color]
     win_prob_delta: float  # actual - optimal for actor
+    win_prob_se: Optional[float] = None
     is_revenge_rob: bool
     revenge_context: Optional[str] = None
     linked_chat_deal: Optional[str] = None
@@ -540,6 +549,8 @@ class MatchMeta(BaseModel):
     players: list[PlayerInfo]
     analysis_ms: int
     coach_mode: Literal["llm", "local_engine"]
+    engine_version: str = "2.0-cae"
+    playouts_total: int = 0
     capture_warning: Optional[str] = None
 
 
@@ -568,6 +579,7 @@ class MatchListItem(BaseModel):
     solo_score: int
     social_score: int
     total_turns: int
+    engine_version: str = "2.0-cae"
     players: list[PlayerInfo]
 
 

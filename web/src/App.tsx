@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { deleteMatch, getHealth, getReview, listAccounts, listMatches, loadDemoMatch, updateMatchMeta } from "./api";
+import {
+  deleteMatch,
+  getAnalysisProgress,
+  getHealth,
+  getReview,
+  listAccounts,
+  listMatches,
+  loadDemoMatchStream,
+  reanalyzeMatchStream,
+  updateMatchMeta,
+} from "./api";
 import { CoachChat, type CoachChatHandle } from "./components/CoachChat";
 import { HexBoard } from "./components/HexBoard";
 import { LuckStatsPanel } from "./components/LuckStatsPanel";
@@ -8,7 +18,7 @@ import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { SocialPanel } from "./components/SocialPanel";
 import { TurnInspector } from "./components/TurnInspector";
 import { WinProbChart } from "./components/WinProbChart";
-import type { AccountSummary, HighlightTarget, MatchListItem, ReviewReport } from "./types";
+import type { AccountSummary, AnalysisProgress, HighlightTarget, MatchListItem, ReviewReport } from "./types";
 import { buildBoardLookup, sameTarget } from "./utils/boardRefs";
 
 type TabId = "turn" | "social" | "coach" | "luck";
@@ -56,6 +66,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>("turn");
   const [isPlaying, setIsPlaying] = useState(false);
   const [loadingDemo, setLoadingDemo] = useState(false);
+  const [reanalyzing, setReanalyzing] = useState(false);
+  const [analysisProgress, setAnalysisProgress] = useState<AnalysisProgress | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -531,11 +543,60 @@ export default function App() {
     return qs.slice(0, 3);
   }, [report, currentSnapshot]);
 
+  // Poll backend for extension-triggered background imports when no local SSE stream is active
+  const bgWasActiveRef = useRef(false);
+  useEffect(() => {
+    if (loadingDemo || reanalyzing) return;
+    let alive = true;
+    let timer: number | undefined;
+
+    const check = async () => {
+      if (!alive || document.visibilityState === "hidden") {
+        if (alive) timer = window.setTimeout(check, 2500);
+        return;
+      }
+      try {
+        const prog = await getAnalysisProgress();
+        if (!alive) return;
+        if (prog.active) {
+          bgWasActiveRef.current = true;
+          setAnalysisProgress(prog);
+          timer = window.setTimeout(check, 500);
+          return;
+        }
+        if (bgWasActiveRef.current) {
+          bgWasActiveRef.current = false;
+          setAnalysisProgress(null);
+          const list = await refreshLibrary(selectedAccount, searchQuery).catch(() => []);
+          if (alive && list.length > 0 && (!report || list[0].match_id !== report.match_meta.match_id)) {
+            await loadMatch(list[0].match_id);
+          }
+        }
+      } catch {
+        // ignore transient polling errors
+      }
+      if (alive) timer = window.setTimeout(check, 2500);
+    };
+
+    timer = window.setTimeout(check, 1200);
+    return () => {
+      alive = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [loadingDemo, reanalyzing, refreshLibrary, selectedAccount, searchQuery, report, loadMatch]);
+
   const handleLoadDemo = async () => {
     setLoadingDemo(true);
     setError(null);
+    setAnalysisProgress({
+      active: true,
+      stage: "opening",
+      percent: 2,
+      message: "Starting Engine v2 deep analysis...",
+      elapsed_ms: 0,
+    });
     try {
-      const demoReport = await loadDemoMatch();
+      const demoReport = await loadDemoMatchStream((p) => setAnalysisProgress(p));
       setReport(demoReport);
       setAccountDraft(demoReport.match_meta.pov_account);
       setCurrentIndex(0);
@@ -547,8 +608,44 @@ export default function App() {
       setError(err instanceof Error ? err.message : "Failed to load sample match.");
     } finally {
       setLoadingDemo(false);
+      setAnalysisProgress(null);
     }
   };
+
+  const handleReanalyze = async () => {
+    if (!report || reanalyzing) return;
+    const matchId = report.match_meta.match_id;
+    const prevIdx = currentIndex;
+    setReanalyzing(true);
+    setError(null);
+    setAnalysisProgress({
+      active: true,
+      match_id: matchId,
+      title: report.match_meta.title,
+      stage: "opening",
+      percent: 2,
+      message: "Re-running Engine v2 deep analysis...",
+      elapsed_ms: 0,
+    });
+    try {
+      const updated = await reanalyzeMatchStream(matchId, (p) => setAnalysisProgress(p));
+      setReport(updated);
+      setAccountDraft(updated.match_meta.pov_account);
+      setCurrentIndex(Math.max(0, Math.min(updated.timeline.length - 1, prevIdx)));
+      clearOverlay();
+      await refreshLibrary(selectedAccount, searchQuery).catch(() => {});
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to re-analyze match.");
+    } finally {
+      setReanalyzing(false);
+      setAnalysisProgress(null);
+    }
+  };
+
+  const progressPct = Math.max(0, Math.min(100, analysisProgress?.percent ?? 0));
+  const progressElapsedSec = analysisProgress?.elapsed_ms
+    ? `${(analysisProgress.elapsed_ms / 1000).toFixed(1)}s`
+    : "";
 
   return (
     <div className="app-shell">
@@ -583,6 +680,22 @@ export default function App() {
         </div>
 
         <div className="topbar-controls">
+          {report && (
+            <button
+              id="btn-reanalyze"
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={handleReanalyze}
+              disabled={reanalyzing}
+              title={
+                report.match_meta.playouts_total
+                  ? `Re-run Engine v2 Deep analysis (last run: ${report.match_meta.playouts_total.toLocaleString()} playouts)`
+                  : "Re-run Engine v2 Deep analysis on this match"
+              }
+            >
+              {reanalyzing ? "Analyzing..." : "Re-analyze"}
+            </button>
+          )}
           {report && (
             editingAccount ? (
               <form className="account-edit-form" onSubmit={handleSaveAccountTag}>
@@ -649,6 +762,30 @@ export default function App() {
         />
 
         <div className="app-main-area">
+          {analysisProgress?.active && report && (
+            <div className="analysis-progress-banner-wrap">
+              <div className="analysis-progress-banner" role="status" aria-live="polite">
+                <div className="analysis-progress-head">
+                  <span className="analysis-progress-msg">
+                    {analysisProgress.message || "Running Engine v2 deep analysis..."}
+                  </span>
+                  <span className="analysis-progress-meta mono">
+                    {progressPct}%{progressElapsedSec ? ` · ${progressElapsedSec}` : ""}
+                  </span>
+                </div>
+                <div
+                  className="analysis-progress-track"
+                  role="progressbar"
+                  aria-valuenow={progressPct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <div className="analysis-progress-fill" style={{ width: `${progressPct}%` }} />
+                </div>
+              </div>
+            </div>
+          )}
+
           {error && (
             <main className="loading-state">
               <h2 style={{ marginTop: 0, fontFamily: "var(--font-display)" }}>Unable to Load Review</h2>
@@ -660,34 +797,63 @@ export default function App() {
 
           {!error && loading && (
             <main className="loading-state">
-              <h2 style={{ marginTop: 0, fontFamily: "var(--font-display)" }}>Analyzing 4-Player Match...</h2>
+              <h2 style={{ marginTop: 0, fontFamily: "var(--font-display)" }}>Loading Match Review...</h2>
               <p style={{ color: "var(--muted)", margin: 0 }}>
-                Replaying events, building public hand beliefs, and running CRN equity evaluations.
+                Reading match library and preparing board state.
               </p>
             </main>
           )}
 
           {!error && !loading && !report && (
             <main className="loading-state">
-              <h2 style={{ marginTop: 0, fontFamily: "var(--font-display)" }}>Ready for Your First Match</h2>
-              <p style={{ color: "var(--muted)", margin: "0 0 10px", lineHeight: 1.5 }}>
-                Your local match library is clean and empty. Play a 4-player game on <strong>colonist.io</strong> with
-                the passive HexReview Chrome extension loaded, and it will auto-sync right into your sidebar when the game ends.
-              </p>
-              <p style={{ color: "var(--muted)", fontSize: 12.5, margin: "0 0 18px" }}>
-                {coachMode === "llm"
-                  ? `Table-talk LLM analysis ready via ${llmProvider}${llmModel ? ` (${llmModel})` : ""}.`
-                  : "Optional: run Ollama locally (e.g. ollama pull gemma4:26b, or gemma4:12b on 16 GB RAM) or configure a cloud LLM key in .env for AI coaching and table-talk analysis."}
-              </p>
-              <button
-                id="btn-load-demo"
-                type="button"
-                className="btn btn-primary"
-                onClick={handleLoadDemo}
-                disabled={loadingDemo}
-              >
-                {loadingDemo ? "Loading Sample Match..." : "Load Sample Match"}
-              </button>
+              <h2 style={{ marginTop: 0, fontFamily: "var(--font-display)" }}>
+                {analysisProgress?.active ? "Analyzing 4-Player Match" : "Ready for Your First Match"}
+              </h2>
+              {analysisProgress?.active ? (
+                <div className="analysis-progress-card" role="status" aria-live="polite">
+                  <div className="analysis-progress-head">
+                    <span className="analysis-progress-msg">
+                      {analysisProgress.message || "Running deep MAP-Elites playouts..."}
+                    </span>
+                    <span className="analysis-progress-meta mono">
+                      {progressPct}%{progressElapsedSec ? ` · ${progressElapsedSec}` : ""}
+                    </span>
+                  </div>
+                  <div
+                    className="analysis-progress-track"
+                    role="progressbar"
+                    aria-valuenow={progressPct}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                  >
+                    <div className="analysis-progress-fill" style={{ width: `${progressPct}%` }} />
+                  </div>
+                  <p className="analysis-progress-sub">
+                    Running full-game 4-player playouts across opening picks, timeline, turn decisions, and trades.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <p style={{ color: "var(--muted)", margin: "0 0 10px", lineHeight: 1.5 }}>
+                    Your local match library is clean and empty. Play a 4-player game on <strong>colonist.io</strong> with
+                    the passive HexReview Chrome extension loaded, and it will auto-sync right into your sidebar when the game ends.
+                  </p>
+                  <p style={{ color: "var(--muted)", fontSize: 12.5, margin: "0 0 18px" }}>
+                    {coachMode === "llm"
+                      ? `Table-talk LLM analysis ready via ${llmProvider}${llmModel ? ` (${llmModel})` : ""}.`
+                      : "Optional: run Ollama locally (e.g. ollama pull gemma4:26b, or gemma4:12b on 16 GB RAM) or configure a cloud LLM key in .env for AI coaching and table-talk analysis."}
+                  </p>
+                  <button
+                    id="btn-load-demo"
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={handleLoadDemo}
+                    disabled={loadingDemo}
+                  >
+                    {loadingDemo ? "Analyzing Sample Match..." : "Load Sample Match"}
+                  </button>
+                </>
+              )}
             </main>
           )}
 

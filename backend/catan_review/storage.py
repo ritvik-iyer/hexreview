@@ -111,6 +111,13 @@ class MatchStorage:
                     continue
 
     def _row_to_list_item(self, row: sqlite3.Row) -> MatchListItem:
+        engine_version = "2.0-cae"
+        try:
+            rep_meta = json.loads(row["report_json"]).get("match_meta") or {}
+            if rep_meta.get("engine_version"):
+                engine_version = str(rep_meta["engine_version"])
+        except Exception:
+            pass
         return MatchListItem(
             match_id=row["match_id"],
             title=row["title"],
@@ -126,6 +133,7 @@ class MatchStorage:
             solo_score=int(row["solo_score"]),
             social_score=int(row["social_score"]),
             total_turns=int(row["total_turns"]),
+            engine_version=engine_version,
             players=json.loads(row["players_json"]),
         )
 
