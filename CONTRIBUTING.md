@@ -11,8 +11,8 @@ HexReview is a post-game tool. Anything that helps someone while a game is in pr
 You'll need Python 3.11+, Node 22.6+, and Chrome.
 
 ```bash
-git clone https://github.com/ritvik-iyer/colonist-review.git
-cd colonist-review
+git clone https://github.com/ritvik-iyer/hexreview.git
+cd hexreview
 make install   # backend venv, web and extension deps, builds extension/dist/
 make start     # backend on :8000, web app on :5173
 ```
