@@ -30,13 +30,12 @@ storage = MatchStorage()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    storage.seed_sample_if_empty(lambda trace: analyze_match(trace, coach_mode=coach_service.mode))
     yield
 
 
 app = FastAPI(
     title="CatanReview API",
-    version="0.1.0",
+    version="0.2.0",
     description="Local-first Colonist.io 4-player base Catan post-game match review API",
     lifespan=lifespan,
 )
@@ -56,7 +55,8 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "storage": "sqlite",
         "coach_mode": coach_service.mode,
-        "llm_provider": coach_service.provider,
+        "llm_provider": coach_service.active_provider,
+        "llm_model": coach_service.active_model,
         "matches_count": storage.count_matches(),
         "accounts_count": len(storage.list_accounts()),
     }
@@ -64,7 +64,6 @@ def health() -> dict[str, Any]:
 
 @app.get("/api/accounts", response_model=list[AccountSummary])
 def list_accounts() -> list[AccountSummary]:
-    storage.seed_sample_if_empty(lambda trace: analyze_match(trace, coach_mode=coach_service.mode))
     return storage.list_accounts()
 
 
@@ -73,24 +72,24 @@ def list_matches(
     account: Optional[str] = Query(default=None),
     search: Optional[str] = Query(default=None),
 ) -> list[MatchListItem]:
-    storage.seed_sample_if_empty(lambda trace: analyze_match(trace, coach_mode=coach_service.mode))
     return storage.list_matches(account=account, search=search)
 
 
 @app.post("/api/matches/import", response_model=ReviewReport)
-def import_match(payload: dict[str, Any]) -> ReviewReport:
+async def import_match(payload: dict[str, Any]) -> ReviewReport:
     try:
         trace = detect_and_normalize(payload)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid match payload: {exc}") from exc
 
     report = analyze_match(trace, coach_mode=coach_service.mode)
+    report = await coach_service.enrich_report_with_table_talk(report)
     storage.save_match(trace, report)
     return report
 
 
 @app.get("/api/matches/{match_id}/review", response_model=ReviewReport)
-def get_review(match_id: str, reanalyze: bool = Query(default=False)) -> ReviewReport:
+async def get_review(match_id: str, reanalyze: bool = Query(default=False)) -> ReviewReport:
     if not reanalyze:
         cached = storage.load_report(match_id)
         if cached is not None:
@@ -99,7 +98,26 @@ def get_review(match_id: str, reanalyze: bool = Query(default=False)) -> ReviewR
     if trace is None:
         raise HTTPException(status_code=404, detail=f"Match '{match_id}' not found")
     report = analyze_match(trace, coach_mode=coach_service.mode)
+    report = await coach_service.enrich_report_with_table_talk(report)
     storage.save_match(trace, report)
+    return report
+
+
+@app.post("/api/matches/{match_id}/analyze-social", response_model=ReviewReport)
+async def analyze_social_talk(match_id: str) -> ReviewReport:
+    """Re-run board-context LLM table-talk analysis on a stored match and persist to SQLite."""
+    report = storage.load_report(match_id)
+    trace = storage.load_trace(match_id)
+    if report is None:
+        if trace is None:
+            raise HTTPException(status_code=404, detail=f"Match '{match_id}' not found")
+        report = analyze_match(trace, coach_mode=coach_service.mode)
+    report = await coach_service.enrich_report_with_table_talk(report)
+    report.match_meta.coach_mode = coach_service.mode
+    if trace is not None:
+        storage.save_match(trace, report)
+    else:
+        storage.save_report(report)
     return report
 
 
@@ -123,6 +141,7 @@ async def ask_coach(match_id: str, req: CoachRequest) -> CoachResponse:
         if trace is None:
             raise HTTPException(status_code=404, detail=f"Match '{match_id}' not found")
         report = analyze_match(trace, coach_mode=coach_service.mode)
+        report = await coach_service.enrich_report_with_table_talk(report)
         storage.save_match(trace, report)
     return await coach_service.answer_question(report, req.turn, req.question)
 

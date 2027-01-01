@@ -185,6 +185,37 @@ class GameState:
                     prod[h.terrain] += 2 * hex_pips(h.number)
         return prod
 
+    def effective_production_rates(self, color: Color, include_robber: bool = True) -> dict[Resource, float]:
+        """Exact 2d6 expected resource cards gained per roll for this player."""
+        p = self.players[color]
+        rates: dict[Resource, float] = {r: 0.0 for r in RESOURCES}
+        for vid in p.settlements:
+            for hid in self.graph.vertex_to_hexes[vid]:
+                if include_robber and hid == self.robber_hex:
+                    continue
+                h = self.graph.hex_by_id[hid]
+                if h.terrain != "desert" and h.number is not None:
+                    rates[h.terrain] += hex_pips(h.number) / 36.0
+        for vid in p.cities:
+            for hid in self.graph.vertex_to_hexes[vid]:
+                if include_robber and hid == self.robber_hex:
+                    continue
+                h = self.graph.hex_by_id[hid]
+                if h.terrain != "desert" and h.number is not None:
+                    rates[h.terrain] += (2.0 * hex_pips(h.number)) / 36.0
+        return rates
+
+    def remaining_vp_probability(self) -> float:
+        """Exact conditional probability that an unrevealed dev card is a Victory Point card."""
+        unrevealed_held = sum(
+            max(0, pl.dev_cards_total - sum(pl.dev_cards_known.values()))
+            for pl in self.players.values()
+        )
+        total_unrevealed = self.dev_deck_remaining + unrevealed_held
+        if total_unrevealed <= 0:
+            return 0.0
+        return max(0.0, min(1.0, self.dev_deck_counts.get("vp", 0) / float(total_unrevealed)))
+
     def board_snapshot(self) -> BoardSnapshot:
         settlements: dict[int, Color] = {}
         cities: dict[int, Color] = {}
@@ -578,13 +609,15 @@ class GameState:
                     victim.hand[event.resource] -= 1
                     p.hand[event.resource] += 1
             else:
-                # Unknown stolen resource: leave exact card transfer to belief tracker,
-                # pick a deterministic card only in tolerant mode if hand counts matter
-                for r in RESOURCES:
-                    if victim.hand[r] > 0:
-                        victim.hand[r] -= 1
-                        p.hand[r] += 1
-                        break
+                # Unknown stolen resource: leave exact distribution to Bayesian belief tracker;
+                # in tolerant state replay, pick the modal resource with a turn-rotating tie-break
+                # instead of systematically draining wood first.
+                offset = (self.turn + len(victim.roads)) % len(RESOURCES)
+                rotated = RESOURCES[offset:] + RESOURCES[:offset]
+                best_r = max(rotated, key=lambda r: victim.hand[r])
+                if victim.hand[best_r] > 0:
+                    victim.hand[best_r] -= 1
+                    p.hand[best_r] += 1
 
         elif etype == "build_road":
             eid = event.edge_id
@@ -661,8 +694,11 @@ class GameState:
                 raise IllegalActionError(f"{actor} already played a dev card this turn")
             if strict and p.dev_cards_total <= 0:
                 raise IllegalActionError(f"{actor} has no dev card to play")
-            if p.dev_cards_known[card] > 0:
+            was_known = p.dev_cards_known[card] > 0
+            if was_known:
                 p.dev_cards_known[card] -= 1
+            elif self.dev_deck_counts.get(card, 0) > 0:
+                self.dev_deck_counts[card] -= 1
             if p.dev_cards_total > 0 and card != "vp":
                 p.dev_cards_total -= 1
             if card != "vp":

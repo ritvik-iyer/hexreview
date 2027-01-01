@@ -1,29 +1,162 @@
-"""Provider-agnostic LLM Coach with grounded deterministic local fallback."""
+"""Provider-agnostic LLM Coach & board-context Table-Talk analyzer with zero-config local Ollama detection."""
 
 from __future__ import annotations
 
+import json
 import os
+import re
+import time
 from typing import Literal, Optional
 
 import httpx
 
-from .schema import CoachResponse, ReviewReport, TurnSnapshot
+from .schema import (
+    ChatAnalysisEntry,
+    ChatEntry,
+    CoachResponse,
+    ReviewReport,
+    TableTalkReport,
+    TurnSnapshot,
+)
+
+_OLLAMA_MODEL_PREFERENCE = (
+    "qwen2.5:7b",
+    "qwen2.5:14b",
+    "qwen2.5",
+    "llama3.1:8b",
+    "llama3.1",
+    "gemma3",
+    "llama3.2",
+)
+
+_ALLOWED_TACTICS = {
+    "threat_redirection",
+    "coalition_building",
+    "deal_negotiation",
+    "robber_diplomacy",
+    "misdirection_or_bluff",
+    "information_leak",
+    "de_escalation",
+    "embargo_rallying",
+    "tilt_or_emotional",
+    "casual_banter",
+}
+
+_ALLOWED_EFFECTIVENESS = {"strong", "neutral", "backfired", "missed_opportunity"}
+
+
+def _pick_preferred_ollama_model(installed: list[str]) -> Optional[str]:
+    if not installed:
+        return None
+    for pref in _OLLAMA_MODEL_PREFERENCE:
+        for m in installed:
+            if m == pref or m.startswith(pref + ":"):
+                return m
+    return installed[0]
+
+
+def _extract_json_object(text: str) -> Optional[dict]:
+    cleaned = text.strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL | re.IGNORECASE)
+    if fence:
+        cleaned = fence.group(1)
+    try:
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                parsed = json.loads(cleaned[start : end + 1])
+                return parsed if isinstance(parsed, dict) else None
+            except json.JSONDecodeError:
+                return None
+    return None
 
 
 class CoachService:
-    """Generates coaching notes and turn-anchored Q&A grounded in simulator output."""
+    """Generates turn-anchored coaching and LLM table-talk social-engineering critiques."""
 
     def __init__(self) -> None:
-        self.provider: str = os.getenv("LLM_PROVIDER", "none").strip().lower()
+        self.provider: str = os.getenv("LLM_PROVIDER", "auto").strip().lower()
         self.api_key: str = os.getenv("LLM_API_KEY", "").strip()
         self.model: str = os.getenv("LLM_MODEL", "").strip()
         self.base_url: str = os.getenv("LLM_BASE_URL", "").strip()
+        self._ollama_cache_ts: float = 0.0
+        self._ollama_cached_model: Optional[str] = None
+
+    def _ollama_root(self) -> str:
+        if self.base_url:
+            root = self.base_url.rstrip("/")
+            if root.endswith("/v1"):
+                root = root[:-3]
+            return root
+        return "http://localhost:11434"
+
+    def _detect_local_ollama(self, force: bool = False) -> Optional[str]:
+        if self.provider in ("none", "openai", "anthropic", "gemini"):
+            return None
+        now = time.monotonic()
+        if not force and self._ollama_cache_ts > 0 and (now - self._ollama_cache_ts) < 60.0:
+            return self._ollama_cached_model
+        self._ollama_cache_ts = now
+        try:
+            with httpx.Client(timeout=0.4) as client:
+                resp = client.get(f"{self._ollama_root()}/api/tags")
+                if resp.status_code != 200:
+                    self._ollama_cached_model = None
+                    return None
+                data = resp.json()
+                models = [
+                    str(m.get("name", "")).strip()
+                    for m in (data.get("models") or [])
+                    if isinstance(m, dict) and m.get("name")
+                ]
+                if not models:
+                    self._ollama_cached_model = None
+                    return None
+                if self.model and any(m == self.model or m.startswith(self.model + ":") for m in models):
+                    self._ollama_cached_model = self.model
+                else:
+                    self._ollama_cached_model = _pick_preferred_ollama_model(models)
+                return self._ollama_cached_model
+        except Exception:
+            self._ollama_cached_model = None
+            return None
+
+    @property
+    def active_provider(self) -> str:
+        if self.provider == "none":
+            return "none"
+        if self.provider in ("openai", "anthropic", "gemini"):
+            return self.provider if self.api_key else "none"
+        if self.provider == "ollama":
+            return "ollama"
+        # auto mode
+        if self._detect_local_ollama():
+            return "ollama"
+        return "none"
+
+    @property
+    def active_model(self) -> Optional[str]:
+        prov = self.active_provider
+        if prov == "none":
+            return None
+        if prov == "ollama":
+            detected = self._detect_local_ollama()
+            return self.model or detected or "qwen2.5:7b"
+        if prov == "openai":
+            return self.model or "gpt-4o-mini"
+        if prov == "anthropic":
+            return self.model or "claude-3-5-sonnet-latest"
+        if prov == "gemini":
+            return self.model or "gemini-2.5-flash"
+        return self.model or None
 
     @property
     def mode(self) -> Literal["llm", "local_engine"]:
-        if self.provider == "ollama" and (self.base_url or self.model):
-            return "llm"
-        if self.provider in ("openai", "anthropic", "gemini") and self.api_key:
+        if self.active_provider != "none":
             return "llm"
         return "local_engine"
 
@@ -81,18 +214,25 @@ class CoachService:
             )
         return snap, "\n".join(lines)
 
-    async def _call_llm(self, system_prompt: str, user_prompt: str) -> Optional[str]:
-        if self.mode != "llm":
+    async def _call_llm(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int = 450,
+        temperature: float = 0.3,
+    ) -> Optional[str]:
+        prov = self.active_provider
+        model = self.active_model
+        if prov == "none" or not model:
             return None
         try:
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                if self.provider in ("openai", "ollama"):
+            async with httpx.AsyncClient(timeout=45.0) as client:
+                if prov in ("openai", "ollama"):
                     url = (
                         self.base_url.rstrip("/")
                         if self.base_url
-                        else ("http://localhost:11434/v1" if self.provider == "ollama" else "https://api.openai.com/v1")
+                        else ("http://localhost:11434/v1" if prov == "ollama" else "https://api.openai.com/v1")
                     ) + "/chat/completions"
-                    model = self.model or ("llama3.1" if self.provider == "ollama" else "gpt-4o-mini")
                     headers = {"Content-Type": "application/json"}
                     if self.api_key:
                         headers["Authorization"] = f"Bearer {self.api_key}"
@@ -105,16 +245,16 @@ class CoachService:
                                 {"role": "system", "content": system_prompt},
                                 {"role": "user", "content": user_prompt},
                             ],
-                            "temperature": 0.3,
+                            "temperature": temperature,
+                            "max_tokens": max_tokens,
                         },
                     )
                     resp.raise_for_status()
                     data = resp.json()
                     return data["choices"][0]["message"]["content"].strip()
 
-                if self.provider == "anthropic":
+                if prov == "anthropic":
                     url = (self.base_url.rstrip("/") if self.base_url else "https://api.anthropic.com") + "/v1/messages"
-                    model = self.model or "claude-3-5-sonnet-latest"
                     resp = await client.post(
                         url,
                         headers={
@@ -124,7 +264,7 @@ class CoachService:
                         },
                         json={
                             "model": model,
-                            "max_tokens": 400,
+                            "max_tokens": max_tokens,
                             "system": system_prompt,
                             "messages": [{"role": "user", "content": user_prompt}],
                         },
@@ -133,8 +273,7 @@ class CoachService:
                     data = resp.json()
                     return data["content"][0]["text"].strip()
 
-                if self.provider == "gemini":
-                    model = self.model or "gemini-2.5-flash"
+                if prov == "gemini":
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.api_key}"
                     resp = await client.post(
                         url,
@@ -148,6 +287,181 @@ class CoachService:
         except Exception:
             return None
         return None
+
+    def _build_chat_board_context(
+        self,
+        msg: ChatEntry,
+        report: ReviewReport,
+        name_map: dict[str, str],
+    ) -> tuple[str, str]:
+        snap = next((t for t in report.timeline if t.turn == msg.turn), None)
+        if snap is None and report.timeline:
+            snap = min(report.timeline, key=lambda t: abs(t.turn - msg.turn))
+
+        if snap is not None:
+            leader = max(snap.win_probs.keys(), key=lambda c: snap.win_probs[c])
+            sp = snap.players_state.get(msg.actor)
+            ld = snap.players_state.get(leader)
+            board_ctx = (
+                f"Leader: {name_map[leader]} ({ld.public_vp if ld else '?'} VP, {snap.win_probs[leader]*100:.1f}% win prob) · "
+                f"Speaker {msg.actor_name}: {sp.public_vp if sp else '?'} VP, {snap.win_probs.get(msg.actor, 0)*100:.1f}% win prob, "
+                f"{sp.total_cards if sp else '?'} cards · Robber on hex {snap.board_state.robber_hex}"
+            )
+        else:
+            board_ctx = f"Turn {msg.turn} board snapshot unavailable"
+
+        outcomes: list[str] = []
+        for tr in report.social_analysis.trades:
+            if msg.turn <= tr.turn <= msg.turn + 2:
+                if tr.status == "executed" and tr.partner:
+                    outcomes.append(
+                        f"T{tr.turn} trade executed ({name_map[tr.proposer]} ↔ {name_map[tr.partner]}, {tr.classification.replace('_', ' ')})"
+                    )
+                else:
+                    outcomes.append(f"T{tr.turn} trade by {name_map[tr.proposer]} {tr.status}")
+        for rob in report.social_analysis.robber_events:
+            if msg.turn <= rob.turn <= msg.turn + 2:
+                vic_txt = name_map[rob.chosen_victim] if rob.chosen_victim else "nobody"
+                outcomes.append(f"T{rob.turn} {name_map[rob.actor]} robbed {vic_txt} (H{rob.chosen_hex})")
+
+        follow_up = "; ".join(outcomes[:4]) if outcomes else "No trades or robber moves in next 2 turns."
+        return board_ctx, follow_up
+
+    async def analyze_table_talk(self, report: ReviewReport) -> TableTalkReport:
+        """Analyze every table chat message against exact board state & subsequent actions via LLM."""
+        name_map = {p.color: p.name for p in report.match_meta.players}
+        pov = report.match_meta.pov_color
+        all_chat: list[ChatEntry] = []
+        for snap in report.timeline:
+            all_chat.extend(snap.chat_messages)
+        all_chat.sort(key=lambda m: (m.turn, m.seq))
+
+        if not all_chat:
+            return TableTalkReport(
+                status="no_chat",
+                model_used=None,
+                overall_assessment="No table chat messages were recorded in this match.",
+                entries=[],
+            )
+
+        selected = all_chat[:25]
+        factual_entries: list[ChatAnalysisEntry] = []
+        payload_items: list[dict] = []
+        for i, msg in enumerate(selected):
+            board_ctx, follow_up = self._build_chat_board_context(msg, report, name_map)
+            factual_entries.append(
+                ChatAnalysisEntry(
+                    turn=msg.turn,
+                    actor=msg.actor,
+                    actor_name=msg.actor_name,
+                    text=msg.text,
+                    tactic="unclassified",
+                    effectiveness="neutral",
+                    board_context=board_ctx,
+                    follow_up_outcome=follow_up,
+                    analysis="",
+                )
+            )
+            payload_items.append(
+                {
+                    "index": i,
+                    "turn": msg.turn,
+                    "speaker": msg.actor_name,
+                    "is_pov_user": (msg.actor == pov),
+                    "text": msg.text,
+                    "board_state": board_ctx,
+                    "next_2_turns_outcome": follow_up,
+                }
+            )
+
+        if self.mode != "llm":
+            return TableTalkReport(
+                status="llm_unavailable",
+                model_used=None,
+                overall_assessment=(
+                    "No LLM connected yet. Install Ollama on macOS "
+                    "(brew install ollama && ollama pull qwen2.5:7b) to analyze table talk, "
+                    "threat redirection, bluffing, and coalition dynamics against live board state."
+                ),
+                entries=factual_entries,
+            )
+
+        system_prompt = (
+            "You are a Grandmaster 4-player Settlers of Catan coach specializing in table talk, "
+            "coalition politics, bluffing, threat redirection, and social engineering. "
+            "Evaluate EACH chat message strictly relative to the provided board state, who the real "
+            "win-probability leader is, and what trades/robber moves actually happened in the next 2 turns. "
+            "Return ONLY valid JSON matching this exact schema:\n"
+            "{\n"
+            '  "overall_assessment": "2-3 crisp sentences summarizing the table politics and POV social engineering",\n'
+            '  "entries": [\n'
+            "    {\n"
+            '      "index": 0,\n'
+            '      "tactic": "one of: threat_redirection | coalition_building | deal_negotiation | robber_diplomacy | misdirection_or_bluff | information_leak | de_escalation | embargo_rallying | tilt_or_emotional | casual_banter",\n'
+            '      "effectiveness": "one of: strong | neutral | backfired | missed_opportunity",\n'
+            '      "analysis": "1-2 concise sentences grounded in the board state and follow-up outcome"\n'
+            "    }\n"
+            "  ]\n"
+            "}"
+        )
+        user_prompt = json.dumps(
+            {
+                "match": report.match_meta.title,
+                "pov_player": name_map[pov],
+                "winner": report.summary.winner_name,
+                "messages": payload_items,
+            },
+            indent=2,
+        )
+
+        raw = await self._call_llm(system_prompt, user_prompt, max_tokens=1400, temperature=0.2)
+        parsed = _extract_json_object(raw) if raw else None
+        if not parsed:
+            return TableTalkReport(
+                status="llm_unavailable",
+                model_used=f"{self.active_provider}/{self.active_model}",
+                overall_assessment=(
+                    f"Connected to {self.active_provider}/{self.active_model}, but the model did not return "
+                    "valid structured JSON for table talk. Try clicking Re-analyze or switching to qwen2.5:7b."
+                ),
+                entries=factual_entries,
+            )
+
+        by_idx: dict[int, dict] = {}
+        for item in parsed.get("entries") or []:
+            if isinstance(item, dict) and isinstance(item.get("index"), int):
+                by_idx[item["index"]] = item
+
+        for i, entry in enumerate(factual_entries):
+            ai = by_idx.get(i)
+            if not ai:
+                continue
+            tactic = str(ai.get("tactic", "casual_banter")).strip().lower()
+            entry.tactic = tactic if tactic in _ALLOWED_TACTICS else "casual_banter"
+            eff = str(ai.get("effectiveness", "neutral")).strip().lower()
+            entry.effectiveness = eff if eff in _ALLOWED_EFFECTIVENESS else "neutral"  # type: ignore[assignment]
+            entry.analysis = str(ai.get("analysis", "")).strip()
+
+        overall = str(parsed.get("overall_assessment") or "Table-talk analysis completed.").strip()
+        return TableTalkReport(
+            status="analyzed",
+            model_used=f"{self.active_provider}/{self.active_model}",
+            overall_assessment=overall,
+            entries=factual_entries,
+        )
+
+    async def enrich_report_with_table_talk(self, report: ReviewReport) -> ReviewReport:
+        tt = await self.analyze_table_talk(report)
+        report.social_analysis.table_dynamics.table_talk = tt
+        if tt.status == "analyzed":
+            report.social_analysis.table_dynamics.chat_deals_detected = [
+                f'Turn {e.turn} — {e.actor_name} [{e.tactic.replace("_", " ")}]: "{e.text}"'
+                for e in tt.entries
+                if e.tactic != "casual_banter"
+            ][:12]
+        else:
+            report.social_analysis.table_dynamics.chat_deals_detected = []
+        return report
 
     def suggested_questions_for_turn(self, report: ReviewReport, turn: int) -> list[str]:
         qs: list[str] = []
@@ -205,7 +519,6 @@ class CoachService:
         if snap is None:
             return "No turn snapshot was found for this match."
 
-        # Placement question
         if any(k in low for k in ("placement", "opening", "draft", "first settlement", "second settlement")):
             pov_picks = [p for p in report.placements if p.is_pov]
             if pov_picks:
@@ -213,18 +526,16 @@ class CoachService:
                 for pk in pov_picks:
                     alt = pk.top_alternatives[0] if pk.top_alternatives else None
                     alt_str = (
-                        f" (best was V{alt.vertex_id} at {alt.pips} pips, {abs(pk.win_prob_delta)*100:.1f}% higher est. win prob)"
+                        f" (best was V{alt.vertex_id} at {alt.pips} pips, {abs(pk.win_prob_delta)*100:.1f}% higher CRN win prob)"
                         if alt and alt.vertex_id != pk.vertex_id
                         else " (top available spot)"
                     )
                     parts.append(f"Round {pk.round_num} V{pk.vertex_id} graded {pk.grade}: {pk.pips} pips{alt_str}")
                 return "Opening draft breakdown: " + " · ".join(parts) + "."
 
-        # Trade question
         if any(k in low for k in ("trade", "offer", "feed", "leader", "deal", "negotiate")):
             here = [t for t in report.social_analysis.trades if t.turn == snap.turn]
             if not here:
-                # Find closest executed trade involving POV
                 pov_trades = [t for t in report.social_analysis.trades if t.involves_pov and t.status == "executed"]
                 if pov_trades:
                     t = min(pov_trades, key=lambda x: abs(x.turn - snap.turn))
@@ -243,7 +554,6 @@ class CoachService:
             if missed:
                 return f"Missed trade opportunity on Turn {snap.turn}: {missed[0].explanation}"
 
-        # Robber question
         if any(k in low for k in ("rob", "robber", "block", "revenge", "steal", "knight")):
             robs = [r for r in report.social_analysis.robber_events if r.turn == snap.turn]
             if not robs:
@@ -253,21 +563,19 @@ class CoachService:
                     return f"No robber move on Turn {snap.turn}. Closest POV robber play was Turn {r.turn}: {r.explanation}"
             else:
                 r = robs[0]
-                extra = f" Linked chat: {r.linked_chat_deal}." if r.linked_chat_deal else ""
+                extra = f" Nearby chat: {r.linked_chat_deal}." if r.linked_chat_deal else ""
                 return f"Turn {r.turn} robber evaluation: {r.explanation}{extra}"
 
-        # Luck question
         if any(k in low for k in ("luck", "dice", "roll", "rng", "seven", "7")):
             pov_luck = next((p for p in report.luck_stats.player_luck if p.color == pov), None)
             if pov_luck:
                 lead_luck = max(report.luck_stats.player_luck, key=lambda x: x.delta_cards)
                 return (
                     f"Across {report.luck_stats.total_rolls} rolls, you collected {pov_luck.actual_cards} cards vs "
-                    f"{pov_luck.expected_cards:.1f} expected ({pov_luck.delta_cards:+.1f} cards, with {pov_luck.seven_out_losses} lost to 7-outs). "
+                    f"{pov_luck.expected_cards:.1f} unblocked expected ({pov_luck.delta_cards:+.1f} cards, with {pov_luck.seven_out_losses} lost to 7-outs). "
                     f"Luckiest player was {lead_luck.name} at {lead_luck.delta_cards:+.1f} cards vs expected."
                 )
 
-        # Default: grounded turn evaluation + alternatives + leader context
         leader = max(snap.win_probs.keys(), key=lambda c: snap.win_probs[c])
         pov_p = snap.win_probs[pov] * 100
         pov_d = snap.win_prob_deltas[pov] * 100

@@ -29,6 +29,8 @@ export default function App() {
 
   const [report, setReport] = useState<ReviewReport | null>(null);
   const [coachMode, setCoachMode] = useState<"llm" | "local_engine">("local_engine");
+  const [llmProvider, setLlmProvider] = useState<string>("none");
+  const [llmModel, setLlmModel] = useState<string | null>(null);
   const [currentIndex, setCurrentIndex] = useState(0);
   const [activeTab, setActiveTab] = useState<TabId>("turn");
   const [isPlaying, setIsPlaying] = useState(false);
@@ -109,6 +111,8 @@ export default function App() {
         ]);
         if (!active) return;
         setCoachMode(health.coach_mode === "llm" ? "llm" : "local_engine");
+        setLlmProvider(health.llm_provider || "none");
+        setLlmModel(health.llm_model ?? null);
         setAccounts(acctList);
         setMatches(list);
         const paramMatch = new URLSearchParams(window.location.search).get("match");
@@ -415,7 +419,9 @@ export default function App() {
             )
           )}
           <span className={`coach-badge ${coachMode === "llm" ? "llm" : ""}`}>
-            {coachMode === "llm" ? "Coach: LLM + Engine" : "Coach: Local Engine"}
+            {coachMode === "llm"
+              ? `Coach: ${llmProvider}${llmModel ? ` (${llmModel})` : ""}`
+              : "Coach: Local Engine"}
           </span>
           <button
             id="btn-open-import"
@@ -467,9 +473,15 @@ export default function App() {
 
           {!error && !loading && !report && (
             <main className="loading-state">
-              <h2 style={{ marginTop: 0, fontFamily: "var(--font-display)" }}>No Matches Stored Yet</h2>
-              <p style={{ color: "var(--muted)", margin: "0 0 16px" }}>
-                Import a match JSON or record a game with the passive Chrome extension to get started.
+              <h2 style={{ marginTop: 0, fontFamily: "var(--font-display)" }}>Ready for Your First Match</h2>
+              <p style={{ color: "var(--muted)", margin: "0 0 10px", lineHeight: 1.5 }}>
+                Your local match library is clean and empty. Play a 4-player game on <strong>colonist.io</strong> with
+                the passive CatanReview Chrome extension loaded, and it will auto-sync right into your sidebar when the game ends.
+              </p>
+              <p style={{ color: "var(--muted)", fontSize: 12.5, margin: "0 0 18px" }}>
+                {coachMode === "llm"
+                  ? `Table-talk LLM analysis ready via ${llmProvider}${llmModel ? ` (${llmModel})` : ""}.`
+                  : "Optional: install Ollama locally on macOS (brew install ollama && ollama pull qwen2.5:7b) for LLM table-talk analysis."}
               </p>
               <button type="button" className="btn btn-primary" onClick={() => setShowImport(true)}>
                 Import Match JSON
@@ -606,6 +618,9 @@ export default function App() {
                       social={report.social_analysis}
                       players={report.match_meta.players}
                       onJumpToTurn={jumpToTurn}
+                      matchId={report.match_meta.match_id}
+                      coachMode={coachMode}
+                      onReportUpdated={setReport}
                     />
                   )}
 

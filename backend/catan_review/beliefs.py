@@ -1,4 +1,4 @@
-"""Public-information hand belief tracker with bounded variant pruning."""
+"""Public-information Bayesian hand belief tracker with weighted variant pruning."""
 
 from __future__ import annotations
 
@@ -22,9 +22,13 @@ def _empty_int() -> dict[Resource, int]:
 @dataclass
 class _World:
     hands: dict[Color, dict[Resource, int]]
+    weight: float = 1.0
 
     def clone(self) -> "_World":
-        return _World(hands={c: h.copy() for c, h in self.hands.items()})
+        return _World(
+            hands={c: h.copy() for c, h in self.hands.items()},
+            weight=self.weight,
+        )
 
     def signature(self) -> tuple:
         return tuple(
@@ -32,18 +36,34 @@ class _World:
         )
 
 
+def _normalize_weights(worlds: list[_World]) -> list[_World]:
+    if not worlds:
+        return []
+    total = sum(max(0.0, w.weight) for w in worlds)
+    if total <= 0.0:
+        uniform = 1.0 / float(len(worlds))
+        for w in worlds:
+            w.weight = uniform
+        return worlds
+    inv = 1.0 / total
+    for w in worlds:
+        w.weight = max(0.0, w.weight) * inv
+    return worlds
+
+
 class PublicBeliefTracker:
-    """Tracks exact known resources plus uncertain robber steals from POV's perspective.
+    """Tracks exact known resources plus probability-weighted robber steal beliefs.
 
     Never reads hidden cards that POV could not legitimately observe.
-    Maintains up to MAX_VARIANTS consistent world hypotheses, pruning impossible
-    branches whenever players build, trade, discard, or play monopoly.
+    Maintains up to MAX_VARIANTS consistent weighted world hypotheses, merging
+    identical states by summing probability mass and conditioning weights via
+    Bayes' rule whenever players build, trade, discard, or play monopoly.
     """
 
     def __init__(self, seat_order: list[Color], pov_color: Color) -> None:
         self.seat_order = list(seat_order)
         self.pov_color = pov_color
-        self.worlds: list[_World] = [_World(hands={c: _empty_int() for c in seat_order})]
+        self.worlds: list[_World] = [_World(hands={c: _empty_int() for c in seat_order}, weight=1.0)]
 
     def clone(self) -> "PublicBeliefTracker":
         t = PublicBeliefTracker.__new__(PublicBeliefTracker)
@@ -53,18 +73,18 @@ class PublicBeliefTracker:
         return t
 
     def _dedupe_and_cap(self, worlds: list[_World]) -> list[_World]:
-        seen: set[tuple] = set()
-        unique: list[_World] = []
+        merged: dict[tuple, _World] = {}
         for w in worlds:
             sig = w.signature()
-            if sig not in seen:
-                seen.add(sig)
-                unique.append(w)
+            existing = merged.get(sig)
+            if existing is None:
+                merged[sig] = w.clone()
+            else:
+                existing.weight += w.weight
+        unique = sorted(merged.values(), key=lambda w: w.weight, reverse=True)
         if len(unique) > MAX_VARIANTS:
-            # Deterministic stride sampling keeps diverse hypotheses without bias
-            step = len(unique) / MAX_VARIANTS
-            unique = [unique[int(i * step)] for i in range(MAX_VARIANTS)]
-        return unique
+            unique = unique[:MAX_VARIANTS]
+        return _normalize_weights(unique)
 
     def _apply_spend(self, actor: Color, cost: dict[Resource, int]) -> None:
         surviving: list[_World] = []
@@ -76,12 +96,13 @@ class PublicBeliefTracker:
                     nw.hands[actor][r] -= n
                 surviving.append(nw)
         if surviving:
-            self.worlds = surviving
+            self.worlds = _normalize_weights(surviving)
         else:
             # Contradiction tolerance: clamp instead of crashing
             for w in self.worlds:
                 for r, n in cost.items():
                     w.hands[actor][r] = max(0, w.hands[actor][r] - n)
+            self.worlds = _normalize_weights(self.worlds)
 
     def _apply_gain(self, actor: Color, gains: dict[Resource, int]) -> None:
         for w in self.worlds:
@@ -108,35 +129,40 @@ class PublicBeliefTracker:
 
         elif etype == "steal":
             victim = event.victim
-            # POV knows exact stolen card when POV is thief or victim
             known_res = event.resource
             if known_res is not None:
                 surviving: list[_World] = []
                 for w in self.worlds:
-                    if w.hands[victim][known_res] > 0:
+                    cnt = w.hands[victim][known_res]
+                    if cnt > 0:
                         nw = w.clone()
                         nw.hands[victim][known_res] -= 1
                         nw.hands[actor][known_res] += 1
                         surviving.append(nw)
                 if surviving:
-                    self.worlds = surviving
+                    self.worlds = _normalize_weights(surviving)
                 else:
                     for w in self.worlds:
                         if w.hands[victim][known_res] > 0:
                             w.hands[victim][known_res] -= 1
                         w.hands[actor][known_res] += 1
+                    self.worlds = _normalize_weights(self.worlds)
             else:
-                # Unknown steal between two opponents: branch over possible resources
+                # Unknown steal between two opponents: exact combinatorial draw probability
                 expanded: list[_World] = []
                 for w in self.worlds:
-                    candidates = [r for r in RESOURCES if w.hands[victim][r] > 0]
-                    if not candidates:
-                        expanded.append(w)
+                    total_cards = sum(w.hands[victim].values())
+                    if total_cards <= 0:
+                        expanded.append(w.clone())
                         continue
-                    for r in candidates:
+                    for r in RESOURCES:
+                        cnt = w.hands[victim][r]
+                        if cnt <= 0:
+                            continue
                         nw = w.clone()
                         nw.hands[victim][r] -= 1
                         nw.hands[actor][r] += 1
+                        nw.weight = w.weight * (cnt / float(total_cards))
                         expanded.append(nw)
                 self.worlds = self._dedupe_and_cap(expanded)
 
@@ -179,7 +205,7 @@ class PublicBeliefTracker:
                             nw.hands[actor][res] += gained
                             surviving.append(nw)
                     if surviving:
-                        self.worlds = surviving
+                        self.worlds = _normalize_weights(surviving)
                     else:
                         for w in self.worlds:
                             total = 0
@@ -188,6 +214,7 @@ class PublicBeliefTracker:
                                     w.hands[c][res] = max(0, w.hands[c][res] - amt)
                                     total += amt
                             w.hands[actor][res] += total
+                        self.worlds = _normalize_weights(self.worlds)
                 else:
                     for w in self.worlds:
                         total = 0
@@ -196,6 +223,7 @@ class PublicBeliefTracker:
                                 total += w.hands[c][res]
                                 w.hands[c][res] = 0
                         w.hands[actor][res] += total
+                    self.worlds = _normalize_weights(self.worlds)
 
         elif etype == "maritime_trade":
             self._apply_spend(actor, {event.give_resource: event.give_count})
@@ -218,7 +246,7 @@ class PublicBeliefTracker:
                         nw.hands[actor][r] += n
                     surviving.append(nw)
             if surviving:
-                self.worlds = surviving
+                self.worlds = _normalize_weights(surviving)
             else:
                 for w in self.worlds:
                     for r, n in event.give.items():
@@ -227,6 +255,7 @@ class PublicBeliefTracker:
                     for r, n in event.receive.items():
                         w.hands[event.partner][r] = max(0, w.hands[event.partner][r] - n)
                         w.hands[actor][r] += n
+                self.worlds = _normalize_weights(self.worlds)
 
         # Always keep POV hand pinned cleanly to true state (since POV knows own hand)
         pov_hand = state_after.players[self.pov_color].hand
@@ -237,11 +266,27 @@ class PublicBeliefTracker:
         if not self.worlds:
             return _empty_float()
         totals = _empty_float()
-        n = float(len(self.worlds))
         for w in self.worlds:
+            wt = w.weight
             for r in RESOURCES:
-                totals[r] += w.hands[color][r]
-        return {r: round(totals[r] / n, 3) for r in RESOURCES}
+                totals[r] += wt * w.hands[color][r]
+        return {r: round(totals[r], 3) for r in RESOURCES}
+
+    def prob_has_resource(self, color: Color, resource: Resource, min_count: int = 1) -> float:
+        """Exact posterior probability that `color` holds at least `min_count` of `resource`."""
+        if not self.worlds:
+            return 0.0
+        return round(
+            sum(w.weight for w in self.worlds if w.hands[color][resource] >= min_count),
+            4,
+        )
+
+    def most_likely_hands(self) -> dict[Color, dict[Resource, int]]:
+        """Return integer hands from the highest-probability consistent world."""
+        if not self.worlds:
+            return {c: _empty_int() for c in self.seat_order}
+        best = max(self.worlds, key=lambda w: w.weight)
+        return {c: h.copy() for c, h in best.hands.items()}
 
     def is_exact(self, color: Color) -> bool:
         if len(self.worlds) <= 1:
@@ -250,5 +295,8 @@ class PublicBeliefTracker:
         return all(w.hands[color] == first for w in self.worlds[1:])
 
     def sample_hands(self, rng: random.Random) -> dict[Color, dict[Resource, int]]:
-        w = rng.choice(self.worlds)
-        return {c: h.copy() for c, h in w.hands.items()}
+        if len(self.worlds) == 1:
+            return {c: h.copy() for c, h in self.worlds[0].hands.items()}
+        weights = [max(0.0, w.weight) for w in self.worlds]
+        chosen = rng.choices(self.worlds, weights=weights, k=1)[0]
+        return {c: h.copy() for c, h in chosen.hands.items()}

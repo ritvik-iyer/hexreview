@@ -242,10 +242,30 @@ export interface OpponentDynamics {
   robs_by_pov: number;
 }
 
+export interface ChatAnalysisEntry {
+  turn: number;
+  actor: Color;
+  actor_name: string;
+  text: string;
+  tactic: string;
+  effectiveness: "strong" | "neutral" | "backfired" | "missed_opportunity";
+  board_context: string;
+  follow_up_outcome: string;
+  analysis: string;
+}
+
+export interface TableTalkReport {
+  status: "analyzed" | "no_chat" | "llm_unavailable";
+  model_used?: string | null;
+  overall_assessment: string;
+  entries: ChatAnalysisEntry[];
+}
+
 export interface TableDynamics {
   opponents: OpponentDynamics[];
   robber_matrix: Record<Color, Record<Color, number>>;
   chat_deals_detected: string[];
+  table_talk?: TableTalkReport | null;
   embargo_turn: number | null;
   embargo_note: string | null;
   social_score: number;

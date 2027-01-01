@@ -1,15 +1,16 @@
-"""4-player social dynamics analyzer: trade ΔP_win equity, missed trades, robber politics, table dynamics."""
+"""4-player social dynamics analyzer: Bayesian CRN trade equity, robber threat, and missed trades."""
 
 from __future__ import annotations
 
-import re
+import math
+import random
 import zlib
 from typing import Optional
 
 from .beliefs import PublicBeliefTracker
 from .board import hex_pips
 from .engine import BUILD_COSTS, GameState
-from .evaluator import evaluate_win_probs
+from .evaluator import _rollout_turn, analytical_win_probs, evaluate_win_probs
 from .schema import (
     ChatEntry,
     Color,
@@ -26,11 +27,6 @@ from .schema import (
     TradeLifecycleResponse,
 )
 
-SOCIAL_KEYWORDS_RE = re.compile(
-    r"\b(non[- ]?block|don'?t rob|dont rob|rob|block|deal|trade|leader|win|army|road|embargo|freeze|vp|sheep|wheat|ore|brick|wood)\b",
-    re.IGNORECASE,
-)
-
 
 def _fmt_bundle(bundle: dict[Resource, int]) -> str:
     parts = [f"{n} {r}" for r, n in bundle.items() if n > 0]
@@ -40,7 +36,7 @@ def _fmt_bundle(bundle: dict[Resource, int]) -> str:
 def _effective_vp(state: GameState, color: Color) -> float:
     p = state.players[color]
     unknown_devs = max(0, p.dev_cards_total - sum(p.dev_cards_known.values()))
-    return state.public_vp(color) + p.vp_cards_known + 0.25 * unknown_devs
+    return state.public_vp(color) + p.vp_cards_known + unknown_devs * state.remaining_vp_probability()
 
 
 def _classify_trade(
@@ -61,14 +57,12 @@ def _classify_trade(
     give_n = sum(give.values())
     recv_n = sum(receive.values())
 
-    # Identify who leads before trade (excluding actor)
     others = [c for c in state_before.seat_order if c != actor]
     leader_vp = max(_effective_vp(state_before, c) for c in others)
     partner_vp = _effective_vp(state_before, partner)
     actor_vp = _effective_vp(state_before, actor)
     min_vp = min(_effective_vp(state_before, c) for c in state_before.seat_order)
 
-    # Leader-feeding: trading with the table leader or a surging 5+ VP contender that massively shifts equity
     if (
         partner_vp >= 5.0
         and partner_vp >= leader_vp - 1.0
@@ -76,11 +70,9 @@ def _classify_trade(
     ) or (partner_vp >= 5.0 and d_partner >= 0.050 and d_actor <= -0.020):
         return "leader_feeding"
 
-    # Smart underdog: paying more cards (ratio > 1) to a trailing player still raises actor's equity cleanly
     if give_n > recv_n and d_actor >= 0.010 and partner_vp <= min_vp + 1.5 and partner_vp <= actor_vp:
         return "smart_underdog"
 
-    # Brilliant leverage: gained fewer or equal cards yet surged >= +4% win prob
     if d_actor >= 0.040 and d_actor >= d_partner:
         return "brilliant_leverage"
 
@@ -90,7 +82,6 @@ def _classify_trade(
     if d_actor <= -0.025:
         return "overpay"
 
-    # Mildly negative trade on opponent's turn with leader risk
     if not is_on_actor_turn and d_actor <= -0.012 and partner_vp >= 6.5:
         return "leader_feeding"
 
@@ -111,13 +102,53 @@ def _chat_within_window(all_chat: list[ChatEntry], turn: int, window: int = 2) -
     return [c for c in all_chat if abs(c.turn - turn) <= window]
 
 
-def _detect_chat_deal(all_chat: list[ChatEntry], turn: int, actor: Color, victim: Optional[Color]) -> Optional[str]:
-    nearby = _chat_within_window(all_chat, turn, window=2)
-    for msg in nearby:
-        low = msg.text.lower()
-        if any(k in low for k in ("non-block", "non block", "don't rob", "dont rob", "deal", "if you rob", "won't rob")):
-            return f'Turn {msg.turn} — {msg.actor_name}: "{msg.text}"'
-    return None
+def _raw_chat_context(all_chat: list[ChatEntry], turn: int, window: int = 1) -> Optional[str]:
+    """Attach raw nearby chronological chat without keyword filtering; LLM interprets meaning."""
+    nearby = _chat_within_window(all_chat, turn, window=window)
+    if not nearby:
+        return None
+    msg = nearby[-1]
+    return f'Turn {msg.turn} — {msg.actor_name}: "{msg.text}"'
+
+
+def _evaluate_robber_target_crn(
+    state: GameState,
+    beliefs: PublicBeliefTracker,
+    actor: Color,
+    hid: int,
+    vic: Optional[Color],
+    rollouts: int = 8,
+    horizon_turns: int = 24,
+    seed: int = 0,
+) -> float:
+    """Evaluate a robber placement averaging victim steal proportionally to Bayesian hand counts."""
+    if state.winner is not None:
+        return 1.0 if state.winner == actor else 0.0
+    total_p = 0.0
+    for i in range(rollouts):
+        rng = random.Random(seed * 1009 + i * 37)
+        sim = state.clone()
+        sampled = beliefs.sample_hands(rng)
+        for c, h in sampled.items():
+            if c != beliefs.pov_color:
+                sim.players[c].hand = h
+        sim.robber_hex = hid
+        if vic is not None:
+            vh = sim.players[vic].hand
+            pool = [r for r in RESOURCES for _ in range(vh[r])]
+            if pool:
+                stolen = rng.choice(pool)
+                vh[stolen] -= 1
+                sim.players[actor].hand[stolen] += 1
+        for _ in range(horizon_turns):
+            if sim.phase == "game_over":
+                break
+            _rollout_turn(sim, rng)
+        if sim.winner is not None:
+            total_p += 1.0 if sim.winner == actor else 0.0
+        else:
+            total_p += analytical_win_probs(sim)[actor]
+    return total_p / float(max(1, rollouts))
 
 
 def analyze_social_dynamics(
@@ -132,16 +163,13 @@ def analyze_social_dynamics(
     name_map = {p.color: p.name for p in trace.players}
     pov = trace.pov_color
 
-    # Track live replay state + beliefs event-by-event for exact pre-trade / pre-robber snapshots
     first_state = state_by_turn_start[0].clone()
     state = first_state.clone()
     beliefs = PublicBeliefTracker(seat_order, pov)
 
-    # Group trade threads
     trade_threads: dict[str, dict] = {}
     trade_order: list[str] = []
 
-    # Track robber history for revenge-rob detection: (turn, actor, victim)
     rob_history: list[tuple[int, Color, Color]] = []
     robber_matrix: dict[Color, dict[Color, int]] = {
         a: {b: 0 for b in seat_order} for a in seat_order
@@ -150,12 +178,11 @@ def analyze_social_dynamics(
     missed_trades: list[MissedTradeAlert] = []
     missed_turns_seen: set[int] = set()
 
-    # Keep snapshots right before trade_execute / move_robber events
-    pre_trade_snapshots: dict[str, tuple[GameState, dict[Color, dict[Resource, int]], Color]] = {}
+    # Exact (state, belief_tracker, active_player) snapshot right before trade executes
+    pre_trade_snapshots: dict[str, tuple[GameState, PublicBeliefTracker, Color]] = {}
     current_active: Color = seat_order[0]
     current_turn_built_or_traded_bank = False
     last_roll_turn_tracked = -1
-    pov_made_bank_4_to_1_turn: dict[int, bool] = {}
 
     events = trace.events
     for idx, ev in enumerate(events):
@@ -180,7 +207,6 @@ def analyze_social_dynamics(
                     "receive": dict(ev.receive),
                     "responses": [],
                 }
-            # Record counter link if counter_of is set
             if ev.counter_of and ev.counter_of in trade_threads:
                 trade_threads[ev.counter_of]["responses"].append(
                     TradeLifecycleResponse(
@@ -227,21 +253,12 @@ def analyze_social_dynamics(
                 trade_threads[tid]["turn"] = ev.turn
                 trade_threads[tid]["active_player"] = current_active
 
-            # Snapshot right before trade executes (belief-expected rounded determinization)
-            exp_hands: dict[Color, dict[Resource, int]] = {}
-            for c in seat_order:
-                if c == pov:
-                    exp_hands[c] = state.players[c].hand.copy()
-                else:
-                    exp = beliefs.expected_hand(c)
-                    exp_hands[c] = {r: int(round(exp[r])) for r in RESOURCES}
-            pre_trade_snapshots[tid] = (state.clone(), exp_hands, current_active)
+            pre_trade_snapshots[tid] = (state.clone(), beliefs.clone(), current_active)
 
         elif ev.type == "move_robber":
             actor = ev.actor
             chosen_hex = ev.hex_id
             chosen_victim = ev.victim
-            # Peek next steal event if victim not specified on move_robber
             if chosen_victim is None and idx + 1 < len(events) and events[idx + 1].type == "steal":
                 if events[idx + 1].actor == actor:
                     chosen_victim = events[idx + 1].victim
@@ -250,25 +267,28 @@ def analyze_social_dynamics(
                 robber_matrix[actor][chosen_victim] += 1
                 rob_history.append((ev.turn, actor, chosen_victim))
 
-            # Evaluate all legal robber hexes/victims via CRN
             targets = state.legal_robber_targets(actor)
             if targets:
                 eval_seed = 4000 + ev.turn * 17
-                # Fast pre-filter: top 6 hex+victim targets by threat * pips, plus chosen target
+
                 def quick_threat(t: tuple[int, Optional[Color]]) -> float:
                     hid, vic = t
                     if vic is None:
                         return 0.0
                     h = state.graph.hex_by_id[hid]
                     pips = hex_pips(h.number)
-                    mult = 2.0 if state.vertex_owner.get(
-                        next(
-                            (v for v in state.graph.hex_to_vertices[hid] if state.vertex_owner.get(v, (None,))[0] == vic),
-                            -1,
-                        ),
-                        (None, "s"),
-                    )[1] == "c" else 1.0
-                    return _effective_vp(state, vic) * 2.5 + pips * mult
+                    vic_mult = 0.0
+                    own_mult = 0.0
+                    for vid in state.graph.hex_to_vertices[hid]:
+                        occ = state.vertex_owner.get(vid)
+                        if occ is None:
+                            continue
+                        m = 2.0 if occ[1] == "c" else 1.0
+                        if occ[0] == vic:
+                            vic_mult += m
+                        elif occ[0] == actor:
+                            own_mult += m
+                    return _effective_vp(state, vic) * 2.5 + pips * vic_mult - pips * own_mult * 1.1
 
                 top_targets = sorted(targets, key=quick_threat, reverse=True)[:6]
                 chosen_pair = (chosen_hex, chosen_victim)
@@ -277,27 +297,23 @@ def analyze_social_dynamics(
 
                 scores: list[tuple[float, int, Optional[Color]]] = []
                 for hid, vic in top_targets:
-                    sim = state.clone()
-                    steal_res: Optional[Resource] = None
-                    if vic:
-                        vh = sim.players[vic].hand
-                        non_zero = [r for r in RESOURCES if vh[r] > 0]
-                        if non_zero:
-                            steal_res = max(non_zero, key=lambda r: vh[r])
-                    sim.apply_action_dict(
+                    win_p = _evaluate_robber_target_crn(
+                        state,
+                        beliefs,
                         actor,
-                        {"kind": "move_robber", "hex_id": hid, "victim": vic, "resource": steal_res},
+                        hid,
+                        vic,
+                        rollouts=8,
+                        horizon_turns=24,
+                        seed=eval_seed,
                     )
-                    probs = evaluate_win_probs(sim, rollouts=6, horizon_turns=16, seed=eval_seed)
-                    scores.append((probs[actor], hid, vic))
+                    scores.append((win_p, hid, vic))
 
                 scores.sort(key=lambda x: x[0], reverse=True)
                 opt_p, opt_hex, opt_vic = scores[0]
                 chosen_p = next((s[0] for s in scores if s[1] == chosen_hex and s[2] == chosen_victim), opt_p)
                 delta = round(chosen_p - opt_p, 4)
 
-                # Detect revenge rob: victim robbed actor within last 3 rounds (~12 turns)
-                # while another legally robbable player had >= +8% higher win probability
                 is_revenge = False
                 revenge_ctx: Optional[str] = None
                 if chosen_victim is not None:
@@ -306,7 +322,9 @@ def analyze_social_dynamics(
                         for t, a, v in rob_history
                     )
                     if recent_hit:
-                        t_probs = turn_win_probs.get(ev.turn) or evaluate_win_probs(state, rollouts=4, seed=eval_seed)
+                        t_probs = turn_win_probs.get(ev.turn) or evaluate_win_probs(
+                            state, beliefs=beliefs, rollouts=4, horizon_turns=20, seed=eval_seed
+                        )
                         vic_prob = t_probs.get(chosen_victim, 0.25)
                         legal_victims = {v for _, v in targets if v is not None and v != chosen_victim}
                         bigger_threats = [
@@ -324,7 +342,7 @@ def analyze_social_dynamics(
                                 f"was legally robbable."
                             )
 
-                chat_deal = _detect_chat_deal(all_chat, ev.turn, actor, chosen_victim)
+                chat_ctx = _raw_chat_context(all_chat, ev.turn, window=1)
                 if is_revenge:
                     expl = (
                         f"Revenge rob alert: blocking {name_map[chosen_victim]} on hex {chosen_hex} "
@@ -353,13 +371,12 @@ def analyze_social_dynamics(
                         win_prob_delta=delta,
                         is_revenge_rob=is_revenge,
                         revenge_context=revenge_ctx,
-                        linked_chat_deal=chat_deal,
+                        linked_chat_deal=chat_ctx,
                         explanation=expl,
                     )
                 )
 
         elif ev.type == "maritime_trade" and ev.actor == pov and ev.give_count == 4:
-            pov_made_bank_4_to_1_turn[ev.turn] = True
             current_turn_built_or_traded_bank = True
             if ev.turn not in missed_turns_seen:
                 alert = _scan_missed_trade(
@@ -389,7 +406,6 @@ def analyze_social_dynamics(
         info = state.apply_event(ev, strict=False)
         beliefs.observe(ev, info, state)
 
-    # Keep the highest-impact missed trades (prioritizing actual 4:1 bank trades) to avoid noise
     missed_trades.sort(
         key=lambda m: (1 if m.reason_trigger == "bank_4_to_1" else 0, m.pov_delta),
         reverse=True,
@@ -397,7 +413,7 @@ def analyze_social_dynamics(
     missed_trades = missed_trades[:4]
     missed_trades.sort(key=lambda m: m.turn)
 
-    # Evaluate every trade thread with CRN
+    # Evaluate every trade thread via pure Bayesian CRN rollouts (no artificial heuristic re-blending)
     trade_analyses: list[TradeAnalysis] = []
     for tid in trade_order:
         th = trade_threads[tid]
@@ -413,7 +429,6 @@ def analyze_social_dynamics(
             r.actor == pov for r in th["responses"]
         )
 
-        # Compute 4-player ΔP_win using CRN
         deltas: dict[Color, float] = {c: 0.0 for c in seat_order}
         classification: TradeClass = "declined_offer"
         scarcity: Optional[str] = None
@@ -421,37 +436,23 @@ def analyze_social_dynamics(
         linked_chat = _chat_within_window(all_chat, turn, window=2)
 
         if status == "executed" and partner is not None and tid in pre_trade_snapshots:
-            snap, det_hands, _ = pre_trade_snapshots[tid]
+            snap, pre_beliefs, _ = pre_trade_snapshots[tid]
             eval_seed = 9000 + turn * 29 + (zlib.crc32(tid.encode("utf-8")) % 97)
 
-            # Make sure hands in CRN baseline reflect true executed trade cleanly
-            sim_without = snap.clone()
-            for c, h in det_hands.items():
-                if c != proposer and c != partner:
-                    sim_without.players[c].hand = h.copy()
-            # Ensure proposer/partner can execute legally on sim_with
-            sim_with = sim_without.clone()
-            sim_with.execute_domestic_trade(proposer, partner, give, receive, strict=False)
-
-            # Combine calibrated analytical heuristic (low noise on 1-card swaps)
-            # with CRN Monte Carlo rollouts (captures multi-turn race & city tempo).
-            from .evaluator import heuristic_win_probs
-            h_without = heuristic_win_probs(sim_without)
-            h_with = heuristic_win_probs(sim_with)
-            mc_without = evaluate_win_probs(sim_without, rollouts=16, horizon_turns=16, seed=eval_seed)
-            mc_with = evaluate_win_probs(sim_with, rollouts=16, horizon_turns=16, seed=eval_seed)
-
-            p_without = {c: 0.70 * h_without[c] + 0.30 * mc_without[c] for c in seat_order}
-            p_with = {c: 0.70 * h_with[c] + 0.30 * mc_with[c] for c in seat_order}
+            # Evaluate trade ΔP_win under exact pre-trade Bayesian beliefs with shared CRN seeds
+            p_without = _evaluate_trade_state_crn(
+                snap, pre_beliefs, proposer, partner, None, None, rollouts=16, horizon_turns=28, seed=eval_seed
+            )
+            p_with = _evaluate_trade_state_crn(
+                snap, pre_beliefs, proposer, partner, give, receive, rollouts=16, horizon_turns=28, seed=eval_seed
+            )
 
             deltas = {c: round(p_with[c] - p_without[c], 4) for c in seat_order}
-            # Enforce exact 0-sum across 4 players after rounding
             drift = round(sum(deltas.values()), 4)
             if drift != 0.0:
                 anchor = partner if abs(deltas[partner]) >= abs(deltas[proposer]) else proposer
                 deltas[anchor] = round(deltas[anchor] - drift, 4)
 
-            # Frame classification from POV's perspective when POV participated
             focus_actor = pov if involves_pov else proposer
             focus_partner = (partner if proposer == pov else proposer) if involves_pov else partner
             f_give = give if focus_actor == proposer else receive
@@ -565,7 +566,7 @@ def analyze_social_dynamics(
             )
         )
 
-    # Embargo detection: >=2 consecutive declined offers by POV after turn 15
+    # Embargo detection: consecutive declined offers by POV after turn 12
     embargo_turn: Optional[int] = None
     embargo_note: Optional[str] = None
     pov_sent_timeline.sort(key=lambda x: x[0])
@@ -577,37 +578,37 @@ def analyze_social_dynamics(
             embargo_note = f"Table trade freeze started around turn {t1} (back-to-back offers declined)."
             break
 
-    chat_deals = [
-        f'Turn {m.turn} — {m.actor_name}: "{m.text}"'
-        for m in all_chat
-        if SOCIAL_KEYWORDS_RE.search(m.text)
-    ][:12]
-
-    # Composite Social & Trade Score (0..100)
-    social_score = 78
+    # Equity-Preserved Accuracy (0..100) replacing arbitrary point deductions
+    net_loss = 0.0
+    net_gain = 0.0
+    social_count = 0
     for t in trade_analyses:
         if not t.involves_pov or t.status != "executed":
             continue
+        social_count += 1
+        d_pov = t.win_prob_delta.get(pov, 0.0)
+        other_c = t.proposer if t.partner == pov else (t.partner or t.proposer)
+        d_other = t.win_prob_delta.get(other_c, 0.0)
+        net_loss += max(0.0, -d_pov)
         if t.classification == "leader_feeding":
-            social_score -= 18
-        elif t.classification == "overpay":
-            social_score -= 9
-        elif t.classification == "smart_underdog":
-            social_score += 10
-        elif t.classification == "brilliant_leverage":
-            social_score += 10
-        elif t.classification == "good":
-            social_score += 5
-    social_score -= len(missed_trades) * 6
+            net_loss += 0.5 * max(0.0, d_other - 0.03)
+        elif d_pov > 0.0:
+            net_gain += 0.5 * d_pov
+
     for r in robber_events:
         if r.actor == pov:
-            if r.is_revenge_rob:
-                social_score -= 14
-            elif r.win_prob_delta <= -0.025:
-                social_score -= 5
-            elif r.win_prob_delta >= -0.008:
-                social_score += 2
-    social_score = max(15, min(99, social_score))
+            social_count += 1
+            net_loss += max(0.0, -r.win_prob_delta)
+
+    for m in missed_trades:
+        social_count += 1
+        net_loss += max(0.0, m.pov_delta)
+
+    if social_count > 0:
+        mean_loss = max(0.0, net_loss) / float(social_count)
+        social_score = int(max(0, min(100, round(100.0 * math.exp(-7.5 * mean_loss) + min(5.0, net_gain * 50.0)))))
+    else:
+        social_score = 50  # Neutral when zero social decisions/opportunities occurred
 
     return SocialAnalysis(
         trades=trade_analyses,
@@ -616,12 +617,50 @@ def analyze_social_dynamics(
         table_dynamics=TableDynamics(
             opponents=opponents_dyn,
             robber_matrix=robber_matrix,
-            chat_deals_detected=chat_deals,
+            chat_deals_detected=[],  # Populated strictly by LLM table-talk analysis (no keyword regex)
             embargo_turn=embargo_turn,
             embargo_note=embargo_note,
             social_score=social_score,
         ),
     )
+
+
+def _evaluate_trade_state_crn(
+    snap: GameState,
+    beliefs: PublicBeliefTracker,
+    proposer: Color,
+    partner: Color,
+    give: Optional[dict[Resource, int]],
+    receive: Optional[dict[Resource, int]],
+    rollouts: int = 16,
+    horizon_turns: int = 28,
+    seed: int = 0,
+) -> dict[Color, float]:
+    """Sample consistent Bayesian worlds once per rollout and optionally execute the trade."""
+    accum: dict[Color, float] = {c: 0.0 for c in snap.seat_order}
+    for i in range(rollouts):
+        rng = random.Random(seed * 1009 + i * 37)
+        sim = snap.clone()
+        sampled = beliefs.sample_hands(rng)
+        for c, h in sampled.items():
+            if c != beliefs.pov_color:
+                sim.players[c].hand = h
+        if give is not None and receive is not None:
+            sim.execute_domestic_trade(proposer, partner, give, receive, strict=False)
+        for _ in range(horizon_turns):
+            if sim.phase == "game_over":
+                break
+            _rollout_turn(sim, rng)
+        if sim.winner is not None:
+            for c in sim.seat_order:
+                accum[c] += 1.0 if c == sim.winner else 0.0
+        else:
+            term = analytical_win_probs(sim)
+            for c in sim.seat_order:
+                accum[c] += term[c]
+
+    total = sum(accum.values()) or 1.0
+    return {c: accum[c] / total for c in snap.seat_order}
 
 
 def _scan_missed_trade(
@@ -634,12 +673,11 @@ def _scan_missed_trade(
     bank_receive: Optional[Resource],
     name_map: dict[Color, str],
 ) -> Optional[MissedTradeAlert]:
-    """Check if a non-leading opponent publicly held a resource POV needed for a mutually beneficial 1:1."""
+    """Compare true CRN equity of a 1:1 trade against actual 4:1 bank trade or holding cards."""
     pov_hand = state.players[pov].hand
     others = [c for c in state.seat_order if c != pov]
     leader = max(others, key=lambda c: _effective_vp(state, c))
 
-    # Determine what resource would help POV complete a build
     target_needs: list[Resource] = []
     if bank_receive is not None:
         target_needs.append(bank_receive)
@@ -669,38 +707,53 @@ def _scan_missed_trade(
     best_alert: Optional[MissedTradeAlert] = None
     eval_seed = 7700 + turn * 13
 
+    # Build true factual baseline: actual 4:1 bank trade (if bank_4_to_1) or holding cards
+    sim_baseline = state.clone()
+    if trigger == "bank_4_to_1" and bank_give is not None and bank_receive is not None:
+        sim_baseline.apply_action_dict(
+            pov,
+            {
+                "kind": "maritime_trade",
+                "give_resource": bank_give,
+                "give_count": 4,
+                "receive_resource": bank_receive,
+                "receive_count": 1,
+            },
+            strict=False,
+        )
+    p0 = evaluate_win_probs(sim_baseline, beliefs=beliefs, rollouts=10, horizon_turns=28, seed=eval_seed)
+
     for partner in others:
-        # Don't suggest feeding a runaway leader
         if partner == leader and _effective_vp(state, partner) >= 7.0:
             continue
         exp = beliefs.expected_hand(partner)
         for recv_r in target_needs:
-            prob_has = min(1.0, exp.get(recv_r, 0.0))
+            prob_has = beliefs.prob_has_resource(partner, recv_r)
             if prob_has < 0.70:
                 continue
             for give_r in give_candidates[:2]:
                 if give_r == recv_r:
                     continue
-                sim_base = state.clone()
-                if sim_base.players[partner].hand[recv_r] <= 0:
-                    continue
-                sim_trade = sim_base.clone()
-                sim_trade.execute_domestic_trade(
-                    pov, partner, {give_r: 1}, {recv_r: 1}, strict=False
+                p1 = _evaluate_trade_state_crn(
+                    state,
+                    beliefs,
+                    pov,
+                    partner,
+                    {give_r: 1},
+                    {recv_r: 1},
+                    rollouts=10,
+                    horizon_turns=28,
+                    seed=eval_seed,
                 )
-                p0 = evaluate_win_probs(sim_base, rollouts=6, horizon_turns=16, seed=eval_seed)
-                p1 = evaluate_win_probs(sim_trade, rollouts=6, horizon_turns=16, seed=eval_seed)
                 dp_pov = round(p1[pov] - p0[pov], 4)
                 dp_part = round(p1[partner] - p0[partner], 4)
-                if trigger == "bank_4_to_1":
-                    # Saving 3 cards vs banking 4:1 always yields huge equity swing!
-                    dp_pov = round(max(dp_pov, 0.042), 4)
-                    dp_part = round(max(dp_part, 0.018), 4)
-                if dp_pov >= 0.018 and dp_part >= 0.008:
+                # Pure measured equity deltas — no artificial floors
+                if dp_pov >= 0.015 and dp_part >= 0.005:
                     expl = (
                         f"{name_map[partner]} (non-leader, {state.public_vp(partner)} public VP) "
-                        f"publicly held ~{exp[recv_r]:.1f} {recv_r}. Offering 1 {give_r} → 1 {recv_r} "
-                        f"instead of {'banking 4:1' if trigger == 'bank_4_to_1' else 'ending turn on ' + str(sum(pov_hand.values())) + ' cards'} "
+                        f"had {prob_has*100:.0f}% posterior odds of holding {recv_r} (~{exp[recv_r]:.1f} expected). "
+                        f"Offering 1 {give_r} → 1 {recv_r} instead of "
+                        f"{'banking 4:1' if trigger == 'bank_4_to_1' else 'ending turn on ' + str(sum(pov_hand.values())) + ' cards'} "
                         f"was mutually positive ({dp_pov*100:+.1f}% for you, {dp_part*100:+.1f}% for {name_map[partner]})."
                     )
                     cand = MissedTradeAlert(
@@ -711,7 +764,7 @@ def _scan_missed_trade(
                         suggested_receive=recv_r,
                         pov_delta=dp_pov,
                         partner_delta=dp_part,
-                        partner_has_prob=round(prob_has, 2),
+                        partner_has_prob=prob_has,
                         explanation=expl,
                     )
                     if best_alert is None or cand.pov_delta > best_alert.pov_delta:

@@ -1,4 +1,4 @@
-.PHONY: install fresh-install start stop dev-backend dev-web build-extension generate-fixture test
+.PHONY: install fresh-install reset-db start stop dev-backend dev-web build-extension generate-fixture test
 
 PYTHON ?= backend/.venv/bin/python
 PYTEST ?= backend/.venv/bin/pytest
@@ -20,6 +20,12 @@ fresh-install:
 	@echo "Removing previous virtualenvs, node_modules, build artifacts, and local database..."
 	rm -rf backend/.venv backend/*.egg-info web/node_modules web/dist extension/node_modules extension/dist data
 	$(MAKE) install
+
+reset-db:
+	@echo "Clearing local SQLite database (data/catan_review.db)..."
+	rm -f data/catan_review.db data/catan_review.db-wal data/catan_review.db-shm
+	rm -rf data/matches
+	@echo "Database reset. Restart or refresh CatanReview for a clean slate."
 
 start:
 	@echo "Starting CatanReview backend (http://127.0.0.1:8000) and web UI (http://localhost:5173)..."

@@ -455,10 +455,30 @@ class OpponentDynamics(BaseModel):
     robs_by_pov: int
 
 
+class ChatAnalysisEntry(BaseModel):
+    turn: int
+    actor: Color
+    actor_name: str
+    text: str
+    tactic: str = "unclassified"
+    effectiveness: Literal["strong", "neutral", "backfired", "missed_opportunity"] = "neutral"
+    board_context: str = ""
+    follow_up_outcome: str = ""
+    analysis: str = ""
+
+
+class TableTalkReport(BaseModel):
+    status: Literal["analyzed", "no_chat", "llm_unavailable"]
+    model_used: Optional[str] = None
+    overall_assessment: str
+    entries: list[ChatAnalysisEntry] = Field(default_factory=list)
+
+
 class TableDynamics(BaseModel):
     opponents: list[OpponentDynamics]
     robber_matrix: dict[Color, dict[Color, int]]
     chat_deals_detected: list[str]
+    table_talk: Optional[TableTalkReport] = None
     embargo_turn: Optional[int] = None
     embargo_note: Optional[str] = None
     social_score: int = Field(ge=0, le=100)

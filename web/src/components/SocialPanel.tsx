@@ -1,11 +1,14 @@
 import React, { useState } from "react";
-import { PLAYER_HEX_COLORS, PLAYER_TEXT_COLORS } from "../api";
-import type { Color, PlayerInfo, Resource, SocialAnalysis } from "../types";
+import { analyzeSocial, PLAYER_HEX_COLORS, PLAYER_TEXT_COLORS } from "../api";
+import type { Color, PlayerInfo, Resource, ReviewReport, SocialAnalysis } from "../types";
 
 interface SocialPanelProps {
   social: SocialAnalysis;
   players: PlayerInfo[];
   onJumpToTurn: (turn: number) => void;
+  matchId?: string;
+  coachMode?: "llm" | "local_engine";
+  onReportUpdated?: (report: ReviewReport) => void;
 }
 
 type FilterMode = "all" | "trades" | "missed" | "robber" | "chat";
@@ -21,10 +24,38 @@ function classLabel(cls: string): string {
   return cls.replace(/_/g, " ");
 }
 
-export const SocialPanel: React.FC<SocialPanelProps> = ({ social, players, onJumpToTurn }) => {
+function effLabel(eff: string): string {
+  return eff.replace(/_/g, " ");
+}
+
+export const SocialPanel: React.FC<SocialPanelProps> = ({
+  social,
+  players,
+  onJumpToTurn,
+  matchId,
+  onReportUpdated,
+}) => {
   const [filter, setFilter] = useState<FilterMode>("all");
+  const [analyzingTalk, setAnalyzingTalk] = useState(false);
+  const [talkError, setTalkError] = useState<string | null>(null);
+
   const nameMap: Record<string, string> = Object.fromEntries(players.map((p) => [p.color, p.name]));
   const seatOrder: Color[] = players.map((p) => p.color);
+  const tableTalk = social.table_dynamics.table_talk;
+
+  const handleAnalyzeTalk = async () => {
+    if (!matchId || !onReportUpdated) return;
+    setAnalyzingTalk(true);
+    setTalkError(null);
+    try {
+      const updated = await analyzeSocial(matchId);
+      onReportUpdated(updated);
+    } catch (err) {
+      setTalkError(err instanceof Error ? err.message : "Failed to analyze table talk.");
+    } finally {
+      setAnalyzingTalk(false);
+    }
+  };
 
   return (
     <div className="inspector-body" style={{ gap: 14 }}>
@@ -35,7 +66,7 @@ export const SocialPanel: React.FC<SocialPanelProps> = ({ social, players, onJum
             ["trades", `Trades (${social.trades.length})`],
             ["missed", `Missed (${social.missed_trades.length})`],
             ["robber", `Robber (${social.robber_events.length})`],
-            ["chat", "Table Chat"],
+            ["chat", "Table Talk"],
           ] as Array<[FilterMode, string]>
         ).map(([key, label]) => (
           <button
@@ -59,7 +90,7 @@ export const SocialPanel: React.FC<SocialPanelProps> = ({ social, players, onJum
       {(filter === "all" || filter === "trades") && (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <h3 className="section-label" style={{ marginBottom: 0 }}>
-            Trade Lifecycles & 4-Player Equity
+            Trade Lifecycles &amp; 4-Player Equity
           </h3>
           {social.trades.length === 0 ? (
             <div className="coach-note-box">No player-to-player trade offers recorded.</div>
@@ -165,7 +196,7 @@ export const SocialPanel: React.FC<SocialPanelProps> = ({ social, players, onJum
                 </div>
                 <p className="social-copy">{m.explanation}</p>
                 <div style={{ fontSize: 11.5, color: "var(--pos)", fontWeight: 600 }}>
-                  Est. mutual EV: You +{(m.pov_delta * 100).toFixed(1)}% · {nameMap[m.partner]} +{(m.partner_delta * 100).toFixed(1)}% (public prob {(m.partner_has_prob * 100).toFixed(0)}%)
+                  Est. mutual EV: You +{(m.pov_delta * 100).toFixed(1)}% · {nameMap[m.partner]} +{(m.partner_delta * 100).toFixed(1)}% (posterior prob {(m.partner_has_prob * 100).toFixed(0)}%)
                 </div>
               </button>
             ))
@@ -177,7 +208,7 @@ export const SocialPanel: React.FC<SocialPanelProps> = ({ social, players, onJum
       {(filter === "all" || filter === "robber") && (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <h3 className="section-label" style={{ marginBottom: 0 }}>
-            Robber Politics & Threat Targeting
+            Robber Politics &amp; Threat Targeting
           </h3>
           {social.robber_events.length === 0 ? (
             <div className="coach-note-box">No robber moves recorded.</div>
@@ -205,7 +236,7 @@ export const SocialPanel: React.FC<SocialPanelProps> = ({ social, players, onJum
                 <p className="social-copy">{rob.explanation}</p>
                 {rob.linked_chat_deal && (
                   <div style={{ fontSize: 11.5, color: "var(--info)" }}>
-                    Linked chat: {rob.linked_chat_deal}
+                    Nearby chat: {rob.linked_chat_deal}
                   </div>
                 )}
               </button>
@@ -214,47 +245,125 @@ export const SocialPanel: React.FC<SocialPanelProps> = ({ social, players, onJum
         </div>
       )}
 
-      {/* Table Dynamics & Chat Highlights */}
+      {/* Table Dynamics & LLM Table-Talk Analysis */}
       {(filter === "all" || filter === "chat") && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <h3 className="section-label" style={{ marginBottom: 0 }}>
-            Opponent Acceptance & Robber Heat
-          </h3>
-          <table className="dynamics-table">
-            <thead>
-              <tr>
-                <th>Opponent</th>
-                <th>Offers Accepted</th>
-                <th>Robbed You</th>
-                <th>You Robbed</th>
-              </tr>
-            </thead>
-            <tbody>
-              {social.table_dynamics.opponents.map((opp) => (
-                <tr key={opp.color}>
-                  <td style={{ fontWeight: 600, color: PLAYER_TEXT_COLORS[opp.color] }}>{opp.name}</td>
-                  <td className="mono">
-                    {opp.accepted_by_opponent}/{opp.offers_sent_by_pov} ({Math.round(opp.acceptance_rate * 100)}%)
-                  </td>
-                  <td className="mono">{opp.robs_against_pov}×</td>
-                  <td className="mono">{opp.robs_by_pov}×</td>
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div>
+            <h3 className="section-label" style={{ marginBottom: 6 }}>
+              Opponent Acceptance &amp; Robber Heat
+            </h3>
+            <table className="dynamics-table">
+              <thead>
+                <tr>
+                  <th>Opponent</th>
+                  <th>Offers Accepted</th>
+                  <th>Robbed You</th>
+                  <th>You Robbed</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-
-          {social.table_dynamics.chat_deals_detected.length > 0 && (
-            <div>
-              <h3 className="section-label">Key Political / Deal Chat Lines</h3>
-              <div className="chat-inline-list">
-                {social.table_dynamics.chat_deals_detected.map((line, i) => (
-                  <div key={i} className="chat-bubble">
-                    {line}
-                  </div>
+              </thead>
+              <tbody>
+                {social.table_dynamics.opponents.map((opp) => (
+                  <tr key={opp.color}>
+                    <td style={{ fontWeight: 600, color: PLAYER_TEXT_COLORS[opp.color] }}>{opp.name}</td>
+                    <td className="mono">
+                      {opp.accepted_by_opponent}/{opp.offers_sent_by_pov} ({Math.round(opp.acceptance_rate * 100)}%)
+                    </td>
+                    <td className="mono">{opp.robs_against_pov}×</td>
+                    <td className="mono">{opp.robs_by_pov}×</td>
+                  </tr>
                 ))}
+              </tbody>
+            </table>
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div className="talk-header-row">
+              <div>
+                <h3 className="section-label" style={{ marginBottom: 2 }}>
+                  Table Talk &amp; Social Engineering
+                </h3>
+                {tableTalk?.model_used && (
+                  <span className="talk-model-note mono">Analyzed by {tableTalk.model_used}</span>
+                )}
               </div>
+              {matchId && onReportUpdated && (
+                <button
+                  id="btn-analyze-social"
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={analyzingTalk}
+                  onClick={handleAnalyzeTalk}
+                >
+                  {analyzingTalk
+                    ? "Analyzing..."
+                    : tableTalk?.status === "analyzed"
+                    ? "Re-analyze"
+                    : "Analyze with LLM"}
+                </button>
+              )}
             </div>
-          )}
+
+            {talkError && <div className="error-box">{talkError}</div>}
+
+            {!tableTalk || tableTalk.status === "no_chat" ? (
+              <div className="coach-note-box">
+                {tableTalk?.overall_assessment ??
+                  "No LLM table-talk analysis run yet. Click Analyze with LLM after installing Ollama locally."}
+              </div>
+            ) : (
+              <>
+                <div
+                  className={
+                    tableTalk.status === "llm_unavailable" ? "scarcity-callout" : "coach-note-box"
+                  }
+                >
+                  {tableTalk.overall_assessment}
+                </div>
+
+                {tableTalk.entries.length > 0 && (
+                  <div className="chat-inline-list">
+                    {tableTalk.entries.map((entry, idx) => (
+                      <button
+                        key={`talk-${entry.turn}-${idx}`}
+                        type="button"
+                        className="table-talk-card"
+                        onClick={() => onJumpToTurn(entry.turn)}
+                      >
+                        <div className="social-card-head">
+                          <span className="social-title">
+                            Turn {entry.turn} ·{" "}
+                            <span style={{ color: PLAYER_TEXT_COLORS[entry.actor] }}>
+                              {entry.actor_name}
+                            </span>
+                          </span>
+                          <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                            {entry.tactic !== "unclassified" && (
+                              <span className="tactic-chip">{classLabel(entry.tactic)}</span>
+                            )}
+                            {tableTalk.status === "analyzed" && (
+                              <span className={`eff-chip ${entry.effectiveness}`}>
+                                {effLabel(entry.effectiveness)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="talk-quote">&ldquo;{entry.text}&rdquo;</div>
+                        {entry.analysis && <p className="social-copy">{entry.analysis}</p>}
+                        <div className="talk-context-meta">
+                          <div>
+                            <strong>Board:</strong> {entry.board_context}
+                          </div>
+                          <div>
+                            <strong>Next 2 turns:</strong> {entry.follow_up_outcome}
+                          </div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
         </div>
       )}
     </div>

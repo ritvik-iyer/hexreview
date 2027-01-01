@@ -28,6 +28,7 @@ export async function getHealth(): Promise<{
   storage?: string;
   coach_mode: string;
   llm_provider: string;
+  llm_model?: string | null;
   matches_count: number;
   accounts_count?: number;
 }> {
@@ -102,5 +103,16 @@ export async function askCoach(matchId: string, turn: number, question: string):
     body: JSON.stringify({ turn, question }),
   });
   if (!r.ok) throw new Error(`Coach request failed (${r.status})`);
+  return r.json();
+}
+
+export async function analyzeSocial(matchId: string): Promise<ReviewReport> {
+  const r = await fetch(`${API_BASE}/api/matches/${encodeURIComponent(matchId)}/analyze-social`, {
+    method: "POST",
+  });
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({ detail: `HTTP ${r.status}` }));
+    throw new Error(err.detail ?? `Table-talk analysis failed (${r.status})`);
+  }
   return r.json();
 }

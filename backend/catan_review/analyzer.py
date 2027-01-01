@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Literal
 
@@ -166,20 +167,12 @@ def analyze_match(
         if not captured_post_roll and phase_for_turn == "main":
             state_after_roll_by_turn[turn] = state_by_turn_start[turn].clone()
 
-        # Evaluate 4-player win probabilities at end of turn using belief-expected hands
-        exp_det_hands: dict[Color, dict] = {}
-        for c in seat_order:
-            if c == pov:
-                exp_det_hands[c] = state.players[c].hand.copy()
-            else:
-                exp = beliefs.expected_hand(c)
-                exp_det_hands[c] = {r: int(round(exp[r])) for r in RESOURCES}
-
+        # Evaluate 4-player win probabilities using exact Bayesian belief sampling
         probs = evaluate_win_probs(
             state,
-            belief_hands=exp_det_hands,
+            beliefs=beliefs,
             rollouts=(8 if phase_for_turn == "main" else 0),
-            horizon_turns=16,
+            horizon_turns=24,
             seed=100 + turn * 11,
         )
         turn_win_probs[turn] = probs
@@ -189,7 +182,6 @@ def analyze_match(
         # Alternatives for POV main-phase turns
         alternatives = []
         if phase_for_turn == "main" and active_player == pov and turn in state_after_roll_by_turn:
-            # Skip redundant alternatives if game already ended this turn
             if state.phase != "game_over":
                 alternatives = evaluate_turn_alternatives(
                     state_after_roll_by_turn[turn],
@@ -198,6 +190,7 @@ def analyze_match(
                     pov,
                     seed=100 + turn * 11,
                     actual_events=t_events,
+                    beliefs=beliefs,
                 )
 
         if state.phase == "game_over":
@@ -329,33 +322,41 @@ def analyze_match(
 
         snap.coach_note = generate_turn_coach_note(snap, name_map, pov, t_here, m_here, r_here)
 
-    # Step 6: Compute Aggregate Match Summary & Grades
+    # Step 6: Compute Equity-Preserved Accuracy Scores & Grades
     pov_picks = [p for p in placements if p.is_pov]
     avg_place_delta = sum(p.win_prob_delta for p in pov_picks) / len(pov_picks) if pov_picks else 0.0
     placement_grade = grade_from_delta(avg_place_delta)
 
-    pov_main_turns = max(1, sum(1 for s in timeline if s.phase == "main" and s.active_player == pov))
-    solo_penalties = sum(
-        (abs(s.key_moment.win_prob_delta) * 100.0)
-        for s in timeline
-        if s.key_moment and s.key_moment.category == "solo" and s.key_moment.win_prob_delta < 0
-    )
-    avg_solo_loss = solo_penalties / pov_main_turns
-    solo_score = int(max(30, min(98, round(92 - avg_solo_loss * 14.0 + max(-12, avg_place_delta * 150)))))
+    solo_losses: list[float] = [abs(min(0.0, p.win_prob_delta)) for p in pov_picks]
+    for s in timeline:
+        if s.phase == "main" and s.active_player == pov and s.alternatives:
+            solo_losses.append(max(0.0, s.alternatives[0].win_prob_delta))
+    mean_solo_loss = sum(solo_losses) / max(1, len(solo_losses))
+    solo_score = int(max(0, min(100, round(100.0 * math.exp(-7.5 * mean_solo_loss)))))
+
     social_score = social.table_dynamics.social_score
-    combined = 0.50 * solo_score + 0.50 * social_score
-    if combined >= 90:
+    has_social_events = (
+        any(t.involves_pov and t.status == "executed" for t in social.trades)
+        or any(r.actor == pov for r in social.robber_events)
+        or len(social.missed_trades) > 0
+    )
+    combined = (0.50 * solo_score + 0.50 * social_score) if has_social_events else float(solo_score)
+    if combined >= 95:
+        overall_grade = "A+"
+    elif combined >= 90:
         overall_grade = "A"
-    elif combined >= 82:
+    elif combined >= 83:
         overall_grade = "B+"
-    elif combined >= 74:
+    elif combined >= 75:
         overall_grade = "B"
-    elif combined >= 64:
+    elif combined >= 67:
         overall_grade = "C+"
-    elif combined >= 54:
+    elif combined >= 58:
         overall_grade = "C"
-    else:
+    elif combined >= 48:
         overall_grade = "D"
+    else:
+        overall_grade = "F"
 
     pov_luck = next((p for p in luck.player_luck if p.color == pov), None)
     dice_delta = pov_luck.delta_cards if pov_luck else 0.0

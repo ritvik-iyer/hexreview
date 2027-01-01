@@ -336,14 +336,3 @@ class MatchStorage:
         with self._connect() as conn:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM matches").fetchone()
             return int(row["cnt"]) if row else 0
-
-    def seed_sample_if_empty(self, analyze_fn) -> None:
-        if self.count_matches() > 0:
-            return
-        fixtures_dir = _repo_root() / "fixtures"
-        for filename in ("sample_4p_match.json", "sample_4p_match_alt.json"):
-            fixture_path = fixtures_dir / filename
-            if fixture_path.exists():
-                trace = MatchTrace.model_validate_json(fixture_path.read_text(encoding="utf-8"))
-                report = analyze_fn(trace)
-                self.save_match(trace, report)

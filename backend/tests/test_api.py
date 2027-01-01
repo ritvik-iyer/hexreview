@@ -1,33 +1,47 @@
-"""Integration tests for FastAPI match review endpoints including SQLite library and multi-account API."""
+"""Integration tests for FastAPI match review endpoints including clean empty DB, multi-account API, and table-talk analysis."""
 
 import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from catan_review.api import app
+from catan_review import api as api_module
+from catan_review.coach import CoachService
+from catan_review.storage import MatchStorage
 
 FIXTURES_DIR = Path(__file__).resolve().parents[2] / "fixtures"
 
 
-def test_api_end_to_end_flow():
-    with TestClient(app) as client:
-        # Health check reports sqlite storage and seeded matches/accounts
+def test_api_end_to_end_flow(tmp_path: Path, monkeypatch):
+    # Isolated empty SQLite DB and offline CoachService for deterministic testing
+    test_store = MatchStorage(data_dir=str(tmp_path / "clean_api.db"))
+    monkeypatch.setattr(api_module, "storage", test_store)
+    monkeypatch.setenv("LLM_PROVIDER", "none")
+    monkeypatch.setattr(api_module, "coach_service", CoachService())
+
+    with TestClient(api_module.app) as client:
+        # Fresh DB starts strictly EMPTY (no dummy games seeded)
         h = client.get("/api/health")
         assert h.status_code == 200
         h_json = h.json()
         assert h_json["status"] == "ok"
         assert h_json["storage"] == "sqlite"
-        assert h_json["matches_count"] >= 2
-        assert h_json["accounts_count"] >= 2
+        assert h_json["matches_count"] == 0
+        assert h_json["accounts_count"] == 0
+        assert h_json["llm_provider"] == "none"
 
-        # Seeded sample matches appear in list
-        m_list = client.get("/api/matches")
-        assert m_list.status_code == 200
-        items = m_list.json()
+        assert client.get("/api/matches").json() == []
+        assert client.get("/api/accounts").json() == []
+
+        # Explicitly import two fixture matches
+        t1 = json.loads((FIXTURES_DIR / "sample_4p_match.json").read_text())
+        t2 = json.loads((FIXTURES_DIR / "sample_4p_match_alt.json").read_text())
+        assert client.post("/api/matches/import", json=t1).status_code == 200
+        assert client.post("/api/matches/import", json=t2).status_code == 200
+
+        items = client.get("/api/matches").json()
         ids = {i["match_id"] for i in items}
-        assert "sample-4p-001" in ids
-        assert "sample-4p-002" in ids
+        assert ids == {"sample-4p-001", "sample-4p-002"}
 
         # Account summary endpoint
         accts = client.get("/api/accounts")
@@ -42,19 +56,34 @@ def test_api_end_to_end_flow():
         assert all(m["pov_account"].lower() == "alex" for m in alex_only.json())
         assert any(m["match_id"] == "sample-4p-001" for m in alex_only.json())
 
-        # Fetch sample review report
+        # Fetch sample review report including table_talk field
         rep = client.get("/api/matches/sample-4p-001/review")
         assert rep.status_code == 200
         rep_data = rep.json()
         assert rep_data["match_meta"]["match_id"] == "sample-4p-001"
         assert rep_data["match_meta"]["pov_account"] == "Alex"
         assert len(rep_data["geometry"]["hexes"]) == 19
+        assert rep_data["social_analysis"]["table_dynamics"]["table_talk"] is not None
+        assert rep_data["social_analysis"]["table_dynamics"]["table_talk"]["status"] in (
+            "llm_unavailable",
+            "no_chat",
+            "analyzed",
+        )
 
-        # Ask Coach grounded question anchored to leader-feed trade
-        lf_trade = next(t for t in rep_data["social_analysis"]["trades"] if t["classification"] == "leader_feeding")
+        # Trigger POST /api/matches/{id}/analyze-social endpoint
+        soc = client.post("/api/matches/sample-4p-001/analyze-social")
+        assert soc.status_code == 200
+        assert soc.json()["social_analysis"]["table_dynamics"]["table_talk"] is not None
+
+        # Ask Coach grounded question anchored to leader-feed trade (or turn 10 fallback)
+        lf_trade = next(
+            (t for t in rep_data["social_analysis"]["trades"] if t["classification"] == "leader_feeding"),
+            None,
+        )
+        anchor_turn = lf_trade["turn"] if lf_trade else 10
         coach = client.post(
             "/api/matches/sample-4p-001/coach",
-            json={"turn": lf_trade["turn"], "question": "Why did that trade shift win probability so much?"},
+            json={"turn": anchor_turn, "question": "Why did that trade shift win probability so much?"},
         )
         assert coach.status_code == 200
         coach_data = coach.json()
@@ -81,7 +110,6 @@ def test_api_end_to_end_flow():
         assert p_json["pov_account"] == "Alex_Main"
         assert p_json["title"] == "Updated Test Match"
 
-        # Cleanup imported match
         dl = client.delete("/api/matches/test-api-raw-99")
         assert dl.status_code == 200
 
