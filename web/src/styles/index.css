@@ -1601,3 +1601,37 @@ select {
     z-index: 40;
   }
 }
+
+/* --- Capture Warning Banner --- */
+.capture-warning-wrap {
+  max-width: 1460px;
+  width: 100%;
+  margin: 0 auto 14px;
+  padding: 0 24px;
+}
+
+.capture-warning-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  background: #fef3c7;
+  border: 1px solid #f59e0b;
+  color: #92400e;
+  border-radius: var(--radius-md);
+  padding: 11px 14px;
+  font-size: 13px;
+  line-height: 1.45;
+  box-shadow: var(--shadow-sm);
+}
+
+.capture-warning-icon {
+  font-size: 15px;
+  line-height: 1.3;
+  flex-shrink: 0;
+}
+
+@media (max-width: 600px) {
+  .capture-warning-wrap {
+    padding: 0 12px;
+  }
+}

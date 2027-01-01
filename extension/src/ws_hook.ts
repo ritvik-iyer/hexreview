@@ -8,8 +8,11 @@
  *   isolated content script solely for post-game match review recording.
  */
 import { decode } from "@msgpack/msgpack";
+import { isNoiseFrame } from "./ws_protocol";
 
 const MESSAGE_SOURCE = "colonist-review-ws";
+const CONTENT_READY_SOURCE = "colonist-review-content-ready";
+const MAX_EARLY_BUFFER = 500;
 
 function isColonistGameSocket(url: string): boolean {
   try {
@@ -51,6 +54,47 @@ function installReadOnlyHook(): void {
     return;
   }
 
+  let frameSeq = 0;
+  let contentReady = false;
+  const earlyBuffer: Array<Record<string, unknown>> = [];
+
+  function dispatch(msg: Record<string, unknown>): void {
+    if (!contentReady) {
+      if (earlyBuffer.length >= MAX_EARLY_BUFFER) {
+        earlyBuffer.shift();
+      }
+      earlyBuffer.push(msg);
+      return;
+    }
+    window.postMessage(msg, window.location.origin);
+  }
+
+  window.addEventListener("message", (event: MessageEvent) => {
+    if (event.source !== window || event.data?.source !== CONTENT_READY_SOURCE) {
+      return;
+    }
+    if (!contentReady) {
+      contentReady = true;
+      for (const buffered of earlyBuffer) {
+        window.postMessage(buffered, window.location.origin);
+      }
+      earlyBuffer.length = 0;
+    }
+  });
+
+  function forwardDecoded(url: string, decoded: unknown): void {
+    if (isNoiseFrame(decoded)) return;
+    frameSeq += 1;
+    dispatch({
+      source: MESSAGE_SOURCE,
+      direction: "in",
+      url,
+      frame_seq: frameSeq,
+      timestamp_ms: Date.now(),
+      payload: decoded,
+    });
+  }
+
   const ProxiedWebSocket = new Proxy(OriginalWebSocket, {
     construct(target, args, newTarget) {
       const ws: WebSocket = Reflect.construct(target, args, newTarget);
@@ -62,53 +106,31 @@ function installReadOnlyHook(): void {
           if (raw instanceof Blob) {
             raw
               .arrayBuffer()
-              .then((buf) => {
-                const decoded = safeDecodeFrame(buf);
-                if (decoded !== null) {
-                  window.postMessage(
-                    {
-                      source: MESSAGE_SOURCE,
-                      direction: "in",
-                      url,
-                      timestamp_ms: Date.now(),
-                      payload: decoded,
-                    },
-                    window.location.origin
-                  );
-                }
-              })
+              .then((buf) => forwardDecoded(url, safeDecodeFrame(buf)))
               .catch(() => {
                 // Ignore unparseable frames silently
               });
             return;
           }
-          const decoded = safeDecodeFrame(raw);
-          if (decoded !== null) {
-            window.postMessage(
-              {
-                source: MESSAGE_SOURCE,
-                direction: "in",
-                url,
-                timestamp_ms: Date.now(),
-                payload: decoded,
-              },
-              window.location.origin
-            );
-          }
+          forwardDecoded(url, safeDecodeFrame(raw));
         });
 
         ws.addEventListener("open", () => {
-          window.postMessage(
-            { source: MESSAGE_SOURCE, event: "socket_open", url, timestamp_ms: Date.now() },
-            window.location.origin
-          );
+          dispatch({
+            source: MESSAGE_SOURCE,
+            event: "socket_open",
+            url,
+            timestamp_ms: Date.now(),
+          });
         });
 
         ws.addEventListener("close", () => {
-          window.postMessage(
-            { source: MESSAGE_SOURCE, event: "socket_close", url, timestamp_ms: Date.now() },
-            window.location.origin
-          );
+          dispatch({
+            source: MESSAGE_SOURCE,
+            event: "socket_close",
+            url,
+            timestamp_ms: Date.now(),
+          });
         });
       }
 

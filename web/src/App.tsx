@@ -136,6 +136,24 @@ export default function App() {
     };
   }, [loadMatch]);
 
+  // Automatically refresh the match library when returning to CatanReview after a game
+  useEffect(() => {
+    let lastRefreshMs = 0;
+    const triggerRefresh = () => {
+      if (document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (now - lastRefreshMs < 3000) return;
+      lastRefreshMs = now;
+      refreshLibrary(selectedAccount, searchQuery).catch(() => {});
+    };
+    window.addEventListener("focus", triggerRefresh);
+    document.addEventListener("visibilitychange", triggerRefresh);
+    return () => {
+      window.removeEventListener("focus", triggerRefresh);
+      document.removeEventListener("visibilitychange", triggerRefresh);
+    };
+  }, [refreshLibrary, selectedAccount, searchQuery]);
+
   const handleAccountFilterChange = useCallback(
     async (acct: string) => {
       setSelectedAccount(acct);
@@ -506,6 +524,17 @@ export default function App() {
                   </ul>
                 </div>
               </section>
+
+              {report.match_meta.capture_warning && (
+                <div className="capture-warning-wrap">
+                  <div className="capture-warning-banner" role="alert">
+                    <span className="capture-warning-icon" aria-hidden="true">⚠</span>
+                    <div>
+                      <strong>Incomplete Capture:</strong> {report.match_meta.capture_warning}
+                    </div>
+                  </div>
+                </div>
+              )}
 
               <main className="workspace">
                 <div className="left-column">

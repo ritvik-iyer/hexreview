@@ -307,6 +307,7 @@ export interface MatchMeta {
   players: PlayerInfo[];
   analysis_ms: number;
   coach_mode: "llm" | "local_engine";
+  capture_warning?: string | null;
 }
 
 export interface ReviewReport {

@@ -84,3 +84,18 @@ def test_api_end_to_end_flow():
         # Cleanup imported match
         dl = client.delete("/api/matches/test-api-raw-99")
         assert dl.status_code == 200
+
+        # Import live Colonist MessagePack wire-format capture
+        live_colonist = json.loads((FIXTURES_DIR / "sample_colonist_live_msgpack.json").read_text())
+        live_colonist["metadata"]["gameId"] = "test-api-live-100"
+        live_imp = client.post("/api/matches/import", json=live_colonist)
+        assert live_imp.status_code == 200
+        live_data = live_imp.json()
+        assert live_data["match_meta"]["match_id"] == "test-api-live-100"
+        assert live_data["match_meta"]["source"] == "colonist_ws"
+        assert live_data["match_meta"]["capture_warning"] is None
+        assert live_data["summary"]["total_turns"] > 10
+        assert live_data["summary"]["overall_grade"] != "—"
+
+        dl_live = client.delete("/api/matches/test-api-live-100")
+        assert dl_live.status_code == 200

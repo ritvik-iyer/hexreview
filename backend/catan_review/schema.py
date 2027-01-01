@@ -520,6 +520,7 @@ class MatchMeta(BaseModel):
     players: list[PlayerInfo]
     analysis_ms: int
     coach_mode: Literal["llm", "local_engine"]
+    capture_warning: Optional[str] = None
 
 
 class ReviewReport(BaseModel):
