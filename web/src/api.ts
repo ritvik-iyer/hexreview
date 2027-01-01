@@ -96,14 +96,116 @@ export async function deleteMatch(matchId: string): Promise<void> {
   if (!r.ok) throw new Error(`Failed to delete match (${r.status})`);
 }
 
-export async function askCoach(matchId: string, turn: number, question: string): Promise<CoachResponse> {
+export interface CoachHistoryItem {
+  role: "user" | "assistant";
+  text: string;
+}
+
+export interface CoachStreamHandlers {
+  onStatus?: (status: string) => void;
+  onDelta: (delta: string) => void;
+  onDone: (resp: CoachResponse) => void;
+}
+
+export async function askCoach(
+  matchId: string,
+  turn: number,
+  question: string,
+  history: CoachHistoryItem[] = []
+): Promise<CoachResponse> {
   const r = await fetch(`${API_BASE}/api/matches/${encodeURIComponent(matchId)}/coach`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ turn, question }),
+    body: JSON.stringify({ turn, question, history }),
   });
   if (!r.ok) throw new Error(`Coach request failed (${r.status})`);
   return r.json();
+}
+
+export async function askCoachStream(
+  matchId: string,
+  turn: number,
+  question: string,
+  history: CoachHistoryItem[],
+  handlers: CoachStreamHandlers,
+  signal?: AbortSignal
+): Promise<void> {
+  const r = await fetch(`${API_BASE}/api/matches/${encodeURIComponent(matchId)}/coach/stream`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    },
+    body: JSON.stringify({ turn, question, history }),
+    signal,
+  });
+  if (!r.ok) {
+    throw new Error(`Coach stream failed (${r.status})`);
+  }
+  if (!r.body) {
+    const fallback = await askCoach(matchId, turn, question, history);
+    handlers.onDelta(fallback.answer);
+    handlers.onDone(fallback);
+    return;
+  }
+
+  const reader = r.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let doneCalled = false;
+
+  const processLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line.startsWith("data:")) return;
+    const payloadStr = line.slice(5).trim();
+    if (!payloadStr) return;
+    let ev: Record<string, unknown>;
+    try {
+      ev = JSON.parse(payloadStr) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (ev.type === "status" && typeof ev.status === "string") {
+      handlers.onStatus?.(ev.status);
+    } else if (ev.type === "delta" && typeof ev.delta === "string") {
+      handlers.onDelta(ev.delta);
+    } else if (ev.type === "done") {
+      doneCalled = true;
+      handlers.onDone({
+        turn: typeof ev.turn === "number" ? ev.turn : turn,
+        answer: typeof ev.answer === "string" ? ev.answer : "",
+        mode: ev.mode === "llm" ? "llm" : "local_engine",
+        suggested_questions: Array.isArray(ev.suggested_questions)
+          ? ev.suggested_questions.map((x) => String(x))
+          : [],
+      });
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      processLine(line);
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    for (const line of buffer.split(/\r?\n/)) {
+      processLine(line);
+    }
+  }
+  if (!doneCalled) {
+    handlers.onDone({
+      turn,
+      answer: "",
+      mode: "local_engine",
+      suggested_questions: [],
+    });
+  }
 }
 
 export async function analyzeSocial(matchId: string): Promise<ReviewReport> {

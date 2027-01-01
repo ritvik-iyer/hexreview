@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 
 from .analyzer import analyze_match
 from .coach import CoachService
@@ -35,7 +37,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="CatanReview API",
-    version="0.2.0",
+    version="0.2.4",
     description="Local-first Colonist.io 4-player base Catan post-game match review API",
     lifespan=lifespan,
 )
@@ -133,8 +135,7 @@ def update_match(match_id: str, req: MatchUpdateRequest) -> MatchListItem:
     return updated
 
 
-@app.post("/api/matches/{match_id}/coach", response_model=CoachResponse)
-async def ask_coach(match_id: str, req: CoachRequest) -> CoachResponse:
+async def _load_or_analyze_report(match_id: str) -> ReviewReport:
     report = storage.load_report(match_id)
     if report is None:
         trace = storage.load_trace(match_id)
@@ -143,7 +144,40 @@ async def ask_coach(match_id: str, req: CoachRequest) -> CoachResponse:
         report = analyze_match(trace, coach_mode=coach_service.mode)
         report = await coach_service.enrich_report_with_table_talk(report)
         storage.save_match(trace, report)
-    return await coach_service.answer_question(report, req.turn, req.question)
+    return report
+
+
+@app.post("/api/matches/{match_id}/coach", response_model=CoachResponse)
+async def ask_coach(match_id: str, req: CoachRequest) -> CoachResponse:
+    report = await _load_or_analyze_report(match_id)
+    return await coach_service.answer_question(
+        report,
+        req.turn,
+        req.question,
+        history=[m.model_dump() for m in req.history],
+    )
+
+
+@app.post("/api/matches/{match_id}/coach/stream")
+async def ask_coach_stream(match_id: str, req: CoachRequest) -> StreamingResponse:
+    report = await _load_or_analyze_report(match_id)
+    history = [m.model_dump() for m in req.history]
+
+    async def event_gen():
+        async for ev in coach_service.stream_answer_question(
+            report, req.turn, req.question, history=history
+        ):
+            yield f"data: {json.dumps(ev)}\n\n"
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.delete("/api/matches/{match_id}")

@@ -90,6 +90,30 @@ def test_api_end_to_end_flow(tmp_path: Path, monkeypatch):
         assert len(coach_data["answer"]) > 20
         assert len(coach_data["suggested_questions"]) == 3
 
+        # Stream Coach SSE endpoint with multi-turn history
+        stream_resp = client.post(
+            "/api/matches/sample-4p-001/coach/stream",
+            json={
+                "turn": anchor_turn,
+                "question": "Compare my opening placements.",
+                "history": [
+                    {"role": "user", "text": "Why did that trade shift win probability so much?"},
+                    {"role": "assistant", "text": coach_data["answer"]},
+                ],
+            },
+        )
+        assert stream_resp.status_code == 200
+        assert stream_resp.headers["content-type"].startswith("text/event-stream")
+        sse_events = [
+            json.loads(line[5:].strip())
+            for line in stream_resp.text.splitlines()
+            if line.startswith("data:")
+        ]
+        assert any(ev["type"] == "delta" and len(ev["delta"]) > 10 for ev in sse_events)
+        assert sse_events[-1]["type"] == "done"
+        assert sse_events[-1]["mode"] == "local_engine"
+        assert len(sse_events[-1]["suggested_questions"]) == 3
+
         # Import raw Colonist capture JSON with account_override
         raw_colonist = json.loads((FIXTURES_DIR / "sample_colonist_raw.json").read_text())
         raw_colonist["metadata"]["gameId"] = "test-api-raw-99"

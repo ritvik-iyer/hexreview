@@ -585,9 +585,15 @@ class MatchUpdateRequest(BaseModel):
     title: Optional[str] = Field(default=None, max_length=140)
 
 
+class CoachChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    text: str = Field(min_length=1, max_length=4000)
+
+
 class CoachRequest(BaseModel):
     turn: int = Field(ge=0)
     question: str = Field(min_length=1, max_length=2000)
+    history: list[CoachChatMessage] = Field(default_factory=list, max_length=20)
 
 
 class CoachResponse(BaseModel):

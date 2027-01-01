@@ -6,7 +6,7 @@ import json
 import os
 import re
 import time
-from typing import Literal, Optional
+from typing import Any, AsyncIterator, Literal, Optional
 
 import httpx
 
@@ -14,6 +14,7 @@ from .schema import (
     ChatAnalysisEntry,
     ChatEntry,
     CoachResponse,
+    RESOURCES,
     ReviewReport,
     TableTalkReport,
     TurnSnapshot,
@@ -54,12 +55,145 @@ _ALLOWED_EFFECTIVENESS = {"strong", "neutral", "backfired", "missed_opportunity"
 _RE_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _RE_GEMMA_THOUGHT = re.compile(r"<\|channel>thought.*?<channel\|>", re.DOTALL | re.IGNORECASE)
 
+_COACH_SYSTEM_PROMPT = (
+    "You are a Grandmaster 4-player Settlers of Catan coach reviewing a completed match with the student. "
+    "Answer the student's exact question directly in crisp, concrete Catan terms grounded strictly in the "
+    "provided board geometry, hex numbers, terrains, ports, resource scarcity, opening draft placements, "
+    "per-player pip production, hands, trades, robber plays, and simulator numbers.\n"
+    "Rules:\n"
+    "- NEVER guess or invent what resources or numbers are on an intersection; read them verbatim from the context.\n"
+    "- NEVER give vague filler like 'this combination likely provides synergy' or 'high table equity'. "
+    "Name the exact hex numbers, resources, ports, missing resources (0-pip bottlenecks), number diversity, "
+    "and road expansion paths.\n"
+    "- When comparing two spots (e.g. student's pick vs a 9-5-10 or engine top pick), contrast: total pips, "
+    "exact resources gained vs lost, scarcity on THIS board, port synergy, and pairing with the other settlement.\n"
+    "- Be candid about simulator assumptions vs real human Catan: if the CRN engine downgraded a strong wheat/ore "
+    "or specialist spot because its rollouts do NOT simulate human-to-human player trading (only maritime/port trades), "
+    "explicitly explain that trade-off instead of pretending the engine is infallible.\n"
+    "- Keep answers concise and scannable (4-8 sentences or 2-4 crisp bullet points unless the student asks for more)."
+)
+
 
 def _strip_thinking_tags(text: str) -> str:
     """Remove internal reasoning blocks emitted by thinking models (Qwen3/Gemma4)."""
     cleaned = _RE_THINK_BLOCK.sub("", text)
     cleaned = _RE_GEMMA_THOUGHT.sub("", cleaned)
     return cleaned.strip()
+
+
+class _ThinkingTagStripper:
+    """Stateful streaming filter stripping <think>...</think> and <|channel>thought...<channel|> across chunk boundaries."""
+
+    _OPEN_THINK = "<think>"
+    _CLOSE_THINK = "</think>"
+    _OPEN_GEMMA = "<|channel>thought"
+    _CLOSE_GEMMA = "<channel|>"
+
+    def __init__(self) -> None:
+        self.mode: Literal["normal", "in_think", "in_gemma"] = "normal"
+        self.buf: str = ""
+        self.saw_thinking: bool = False
+        self.emitted_any: bool = False
+        self._skip_leading_ws: bool = False
+
+    def _emit(self, text: str) -> str:
+        if not text:
+            return ""
+        if self._skip_leading_ws:
+            text = text.lstrip()
+            if not text:
+                return ""
+            self._skip_leading_ws = False
+        self.emitted_any = True
+        return text
+
+    def _partial_tag_start(self, text: str, tags: tuple[str, ...]) -> int:
+        low = text.lower()
+        search_from = 0
+        while True:
+            idx = low.find("<", search_from)
+            if idx < 0:
+                return -1
+            suffix = low[idx:]
+            if any(tag.startswith(suffix) for tag in tags):
+                return idx
+            search_from = idx + 1
+
+    def feed(self, chunk: str) -> tuple[str, bool]:
+        if not chunk:
+            return "", self.mode != "normal"
+
+        self.buf += chunk
+        out_parts: list[str] = []
+
+        while self.buf:
+            if self.mode == "normal":
+                low = self.buf.lower()
+                i_think = low.find(self._OPEN_THINK)
+                i_gemma = low.find(self._OPEN_GEMMA)
+
+                matches: list[tuple[int, int, Literal["in_think", "in_gemma"]]] = []
+                if i_think >= 0:
+                    matches.append((i_think, len(self._OPEN_THINK), "in_think"))
+                if i_gemma >= 0:
+                    matches.append((i_gemma, len(self._OPEN_GEMMA), "in_gemma"))
+
+                if matches:
+                    idx, tag_len, next_mode = min(matches, key=lambda x: x[0])
+                    if idx > 0:
+                        out_parts.append(self._emit(self.buf[:idx]))
+                    self.buf = self.buf[idx + tag_len :]
+                    self.mode = next_mode
+                    self.saw_thinking = True
+                    continue
+
+                partial_idx = self._partial_tag_start(self.buf, (self._OPEN_THINK, self._OPEN_GEMMA))
+                if partial_idx >= 0:
+                    if partial_idx > 0:
+                        out_parts.append(self._emit(self.buf[:partial_idx]))
+                        self.buf = self.buf[partial_idx:]
+                    break
+
+                out_parts.append(self._emit(self.buf))
+                self.buf = ""
+
+            elif self.mode == "in_think":
+                low = self.buf.lower()
+                end_idx = low.find(self._CLOSE_THINK)
+                if end_idx >= 0:
+                    self.buf = self.buf[end_idx + len(self._CLOSE_THINK) :]
+                    self.mode = "normal"
+                    if not self.emitted_any:
+                        self._skip_leading_ws = True
+                    continue
+                keep = len(self._CLOSE_THINK) - 1
+                if len(self.buf) > keep:
+                    self.buf = self.buf[-keep:]
+                break
+
+            else:  # in_gemma
+                low = self.buf.lower()
+                end_idx = low.find(self._CLOSE_GEMMA)
+                if end_idx >= 0:
+                    self.buf = self.buf[end_idx + len(self._CLOSE_GEMMA) :]
+                    self.mode = "normal"
+                    if not self.emitted_any:
+                        self._skip_leading_ws = True
+                    continue
+                keep = len(self._CLOSE_GEMMA) - 1
+                if len(self.buf) > keep:
+                    self.buf = self.buf[-keep:]
+                break
+
+        return "".join(out_parts), self.mode != "normal"
+
+    def flush(self) -> str:
+        if self.mode != "normal" or not self.buf:
+            self.buf = ""
+            return ""
+        tail = self._emit(self.buf)
+        self.buf = ""
+        return tail
 
 
 def _pick_preferred_ollama_model(installed: list[str]) -> Optional[str]:
@@ -90,6 +224,47 @@ def _extract_json_object(text: str) -> Optional[dict]:
             except json.JSONDecodeError:
                 return None
     return None
+
+
+def _summarize_event_for_coach(ev: dict[str, Any], name_map: dict[str, str], hex_desc: dict[int, str], vertex_desc: Any) -> str:
+    t = str(ev.get("type", ""))
+    actor = name_map.get(str(ev.get("actor", "")), str(ev.get("actor", "")))
+    if t == "setup_settlement":
+        vid = ev.get("vertex_id")
+        return f"{actor} setup settlement (R{ev.get('round_num')}) on {vertex_desc(vid)}"
+    if t == "setup_road":
+        return f"{actor} setup road E{ev.get('edge_id')}"
+    if t == "roll_dice":
+        return f"{actor} rolled {ev.get('total')} ({ev.get('die1')}+{ev.get('die2')})"
+    if t == "discard":
+        cards = ev.get("cards") or {}
+        total = sum(int(v) for v in cards.values()) if isinstance(cards, dict) else 0
+        return f"{actor} discarded {total} cards"
+    if t == "move_robber":
+        hid = ev.get("hex_id")
+        vic = name_map.get(str(ev.get("victim")), "") if ev.get("victim") else ""
+        h_lbl = hex_desc.get(int(hid), f"H{hid}") if hid is not None else "unknown hex"
+        return f"{actor} moved robber to {h_lbl}" + (f" (stole from {vic})" if vic else "")
+    if t == "build_road":
+        return f"{actor} built road E{ev.get('edge_id')}" + (" (free)" if ev.get("free") else "")
+    if t == "build_settlement":
+        return f"{actor} built settlement on {vertex_desc(ev.get('vertex_id'))}"
+    if t == "build_city":
+        return f"{actor} upgraded city on {vertex_desc(ev.get('vertex_id'))}"
+    if t == "buy_dev_card":
+        return f"{actor} bought a dev card"
+    if t == "play_dev_card":
+        return f"{actor} played {str(ev.get('card', '')).replace('_', ' ')}"
+    if t == "maritime_trade":
+        return f"{actor} bank trade {ev.get('give_count')} {ev.get('give_resource')} -> {ev.get('receive_count')} {ev.get('receive_resource')}"
+    if t == "trade_execute":
+        partner = name_map.get(str(ev.get("partner", "")), str(ev.get("partner", "")))
+        g = ", ".join(f"{v} {k}" for k, v in (ev.get("give") or {}).items() if v)
+        r = ", ".join(f"{v} {k}" for k, v in (ev.get("receive") or {}).items() if v)
+        return f"{actor} traded {g} <-> {r} with {partner}"
+    if t == "game_over":
+        return f"Game over — {name_map.get(str(ev.get('winner', '')), ev.get('winner'))} won"
+    return ""
 
 
 class CoachService:
@@ -186,32 +361,193 @@ class CoachService:
 
         pov = report.match_meta.pov_color
         name_map = {p.color: p.name for p in report.match_meta.players}
+        hex_map = {h.id: h for h in report.geometry.hexes}
+        vert_map = {v.id: v for v in report.geometry.vertices}
+        edge_map = {e.id: e for e in report.geometry.edges}
+
+        ports_by_vid: dict[int, list[str]] = {}
+        for port in report.geometry.ports:
+            p_label = "3:1" if port.port_type == "3:1" else f"2:1 {port.port_type}"
+            for vid in port.vertices:
+                ports_by_vid.setdefault(vid, []).append(p_label)
+
+        hex_desc: dict[int, str] = {
+            h.id: (f"H{h.id}: desert" if h.terrain == "desert" else f"H{h.id}: {h.number}-{h.terrain} ({h.pips}p)")
+            for h in report.geometry.hexes
+        }
+
+        def vertex_combo_and_desc(vid: Optional[int]) -> tuple[str, int, str]:
+            if vid is None or vid not in vert_map:
+                return ("", 0, f"V{vid}")
+            v = vert_map[vid]
+            adj = [hex_map[hid] for hid in v.adjacent_hexes if hid in hex_map]
+            adj.sort(key=lambda h: (h.pips, h.number or 0), reverse=True)
+            total_pips = sum(h.pips for h in adj)
+            parts = [
+                f"{h.number}-{h.terrain}" if h.terrain != "desert" else "desert"
+                for h in adj
+            ]
+            nums = [str(h.number) for h in adj if h.number is not None]
+            num_key = "-".join(nums)
+            p_tags = ports_by_vid.get(vid, [])
+            port_str = f", port: {'/'.join(p_tags)}" if p_tags else ""
+            return (num_key, total_pips, f"V{vid} [{' / '.join(parts)} = {total_pips} pips{port_str}]")
+
+        def describe_vertex(vid: Optional[int]) -> str:
+            return vertex_combo_and_desc(vid)[2]
+
+        def describe_road_edge(eid: Optional[int], from_vid: Optional[int] = None) -> str:
+            if eid is None or eid not in edge_map:
+                return f"E{eid}"
+            e = edge_map[eid]
+            other = e.v2 if from_vid == e.v1 else (e.v1 if from_vid == e.v2 else None)
+            if other is not None and other in ports_by_vid:
+                return f"E{eid} (toward {'/'.join(ports_by_vid[other])} port at V{other})"
+            if other is not None:
+                return f"E{eid} (toward V{other})"
+            return f"E{eid} (V{e.v1}-V{e.v2})"
+
+        # 1. Board & Resource Scarcity Profile
+        res_pips: dict[str, int] = {r: 0 for r in RESOURCES}
+        res_nums: dict[str, list[tuple[int, int]]] = {r: [] for r in RESOURCES}
+        for h in report.geometry.hexes:
+            if h.terrain in res_pips and h.number is not None:
+                res_pips[h.terrain] += h.pips
+                res_nums[h.terrain].append((h.pips, h.number))
+
+        scarcity_parts: list[str] = []
+        min_pips = min(res_pips.values()) if res_pips else 0
+        max_pips = max(res_pips.values()) if res_pips else 0
+        for r in RESOURCES:
+            nums_sorted = [str(n) for _, n in sorted(res_nums[r], reverse=True)]
+            tag = ""
+            if res_pips[r] <= 9 or res_pips[r] == min_pips:
+                tag = " [SCARCE]"
+            elif res_pips[r] >= 13 or res_pips[r] == max_pips:
+                tag = " [ABUNDANT]"
+            scarcity_parts.append(f"{r}: {res_pips[r]} pips ({', '.join(nums_sorted)}){tag}")
+
+        port_lines = [
+            f"{('3:1' if p.port_type == '3:1' else f'2:1 {p.port_type}')} at V{p.vertices[0]}/V{p.vertices[1]}"
+            for p in report.geometry.ports
+        ]
+
         lines = [
-            f"Match: {report.match_meta.title} | POV: {name_map[pov]} ({pov})",
-            f"Turn {snap.turn} ({snap.phase}), active: {name_map[snap.active_player]}, roll: {snap.roll_total}",
+            f"=== MATCH OVERVIEW ===",
+            f"Match: {report.match_meta.title} | POV Student: {name_map[pov]} ({pov}) | Winner: {report.summary.winner_name} ({report.summary.total_turns} turns)",
+            f"Summary Grades: Overall {report.summary.overall_grade}, Placements {report.summary.placement_grade}, Solo {report.summary.solo_score}, Social {report.summary.social_score}, Dice Luck {report.summary.dice_luck_delta:+.1f} cards",
+            "",
+            "=== BOARD RESOURCE SCARCITY (19 hexes) ===",
+            "; ".join(scarcity_parts),
+            "Coastal ports: " + "; ".join(port_lines),
+            "",
+            "=== NOTABLE HIGH-PIP INTERSECTIONS (number-combo -> exact vertex) ===",
+        ]
+
+        # Ensure every placement and alternative vertex is explicitly listed alongside top >=10 pip 3-hex intersections
+        must_include_vids: set[int] = set()
+        for pk in report.placements:
+            must_include_vids.add(pk.vertex_id)
+            for cand in pk.top_alternatives:
+                must_include_vids.add(cand.vertex_id)
+
+        intersections: list[tuple[int, int, str, str]] = []
+        for v in report.geometry.vertices:
+            nk, tp, desc = vertex_combo_and_desc(v.id)
+            if (len(v.adjacent_hexes) == 3 and tp >= 10) or v.id in must_include_vids:
+                intersections.append((tp, v.id, nk, desc))
+        intersections.sort(key=lambda x: (x[0], 1 if x[1] in must_include_vids else 0), reverse=True)
+        selected_intersections: list[tuple[int, int, str, str]] = []
+        seen_vids: set[int] = set()
+        for item in intersections:
+            if item[1] in must_include_vids or len(selected_intersections) < 16:
+                if item[1] not in seen_vids:
+                    selected_intersections.append(item)
+                    seen_vids.add(item[1])
+        for _, _, nk, desc in selected_intersections[:24]:
+            prefix = f"{nk} -> " if nk else ""
+            lines.append(f"- {prefix}{desc}")
+
+        # 2. All 8 Opening Draft Placements + CRN Alternatives
+        if report.placements:
+            lines.append("")
+            lines.append("=== OPENING DRAFT (All 8 Snake-Draft Picks) ===")
+            for pk in report.placements:
+                you_tag = " [YOU]" if pk.is_pov else ""
+                p_name = name_map.get(pk.player, pk.player)
+                _, _, v_desc = vertex_combo_and_desc(pk.vertex_id)
+                r_desc = describe_road_edge(pk.road_edge_id, pk.vertex_id)
+                lines.append(
+                    f"Pick #{pk.pick_index + 1} (T{pk.turn}, R{pk.round_num}) {p_name}{you_tag}: "
+                    f"{v_desc}, Road {r_desc} | Grade {pk.grade} | CRN win prob {pk.win_prob*100:.1f}% ({pk.win_prob_delta*100:+.1f}% vs best)"
+                )
+                if pk.is_pov or pk.turn == snap.turn:
+                    for cand in pk.top_alternatives:
+                        c_nk, _, c_desc = vertex_combo_and_desc(cand.vertex_id)
+                        c_tag = " [CHOSEN]" if cand.vertex_id == pk.vertex_id else ""
+                        combo_hint = f"{c_nk} " if c_nk else ""
+                        lines.append(
+                            f"   alt{c_tag}: {combo_hint}{c_desc} | {cand.win_prob*100:.1f}% ({cand.win_prob_delta*100:+.1f}% vs chosen) — {cand.reason}"
+                        )
+
+        # 3. Current Turn Snapshot
+        lines.append("")
+        lines.append(f"=== CURRENT TURN: Turn {snap.turn} ({snap.phase}) ===")
+        robber_label = hex_desc.get(snap.board_state.robber_hex, f"H{snap.board_state.robber_hex}")
+        lines.append(
+            f"Active: {name_map[snap.active_player]} | Roll: {snap.roll_total if snap.roll_total is not None else 'none'} | Robber on {robber_label}"
+        )
+        lines.append(
             "Win probabilities: "
             + ", ".join(
                 f"{name_map[c]}={snap.win_probs[c]*100:.1f}% ({snap.win_prob_deltas[c]*100:+.1f}%)"
                 for c in snap.win_probs
-            ),
-            "Public VP / Hand totals: "
-            + ", ".join(
-                f"{name_map[c]}: {ps.public_vp} VP, {ps.total_cards} cards, {ps.knights_played}K, road={ps.longest_road_len}"
-                for c, ps in snap.players_state.items()
-            ),
+            )
+        )
+        lines.append("Players at end of this turn:")
+        for c, ps in snap.players_state.items():
+            you_tag = " [YOU]" if c == pov else ""
+            pips_str = ", ".join(f"{r}={ps.pip_production.get(r, 0)}" for r in RESOURCES)
+            missing = [r for r in RESOURCES if ps.pip_production.get(r, 0) == 0]
+            missing_str = f" (MISSING: {', '.join(missing)})" if missing else ""
+            ports_str = ", ".join(ps.ports) if ps.ports else "none"
+            if ps.is_exact_hand:
+                hand_str = "exact hand: " + (", ".join(f"{r}={int(ps.hand_belief.get(r, 0))}" for r in RESOURCES if ps.hand_belief.get(r, 0) > 0) or "empty")
+            else:
+                hand_str = f"{ps.total_cards} cards (belief: " + (", ".join(f"{r}~{ps.hand_belief.get(r, 0):.1f}" for r in RESOURCES if ps.hand_belief.get(r, 0) >= 0.2) or "empty") + ")"
+            lines.append(
+                f"- {name_map[c]}{you_tag}: {ps.public_vp} VP, {ps.settlements_count}S/{ps.cities_count}C/{ps.roads_count}R, "
+                f"roadLen={ps.longest_road_len}, {ps.knights_played}K, ports=[{ports_str}] | pips: {pips_str}{missing_str} | {hand_str}"
+            )
+
+        action_summaries = [
+            s for s in (_summarize_event_for_coach(ev, name_map, hex_desc, describe_vertex) for ev in snap.events) if s
         ]
+        if action_summaries:
+            lines.append("Actions this turn: " + " | ".join(action_summaries))
+
         if snap.key_moment:
             lines.append(
                 f"Key Moment [{snap.key_moment.category}/{snap.key_moment.severity}]: {snap.key_moment.headline}"
             )
+
         if snap.alternatives:
-            lines.append(
-                "Engine alternatives: "
-                + "; ".join(
-                    f"{a.label} ({a.win_prob*100:.1f}%, {a.win_prob_delta*100:+.1f}% vs actual)"
-                    for a in snap.alternatives
+            alt_strs: list[str] = []
+            for a in snap.alternatives:
+                loc_parts: list[str] = []
+                for hl in a.highlights:
+                    if hl.kind == "vertex" and hl.vertex_id is not None:
+                        loc_parts.append(describe_vertex(hl.vertex_id))
+                    elif hl.kind == "hex" and hl.hex_id is not None:
+                        loc_parts.append(hex_desc.get(hl.hex_id, f"H{hl.hex_id}"))
+                    elif hl.kind == "edge" and hl.edge_id is not None:
+                        loc_parts.append(f"E{hl.edge_id}")
+                loc_suffix = f" [{' ; '.join(loc_parts)}]" if loc_parts else ""
+                alt_strs.append(
+                    f"{a.label}{loc_suffix} ({a.win_prob*100:.1f}%, {a.win_prob_delta*100:+.1f}% vs actual — {a.description})"
                 )
-            )
+            lines.append("Turn alternatives: " + "; ".join(alt_strs))
+
         trades_here = [t for t in report.social_analysis.trades if t.turn == snap.turn]
         for t in trades_here:
             lines.append(
@@ -229,7 +565,65 @@ class CoachService:
                 "Chat this turn: "
                 + " | ".join(f'{m.actor_name}: "{m.text}"' for m in snap.chat_messages)
             )
+
+        # 4. Match-Wide Key Moments & Dice Luck Summary
+        lines.append("")
+        lines.append("=== MATCH-WIDE CONTEXT ===")
+        if report.luck_stats.player_luck:
+            lines.append(
+                f"Dice luck ({report.luck_stats.total_rolls} rolls, cards vs unblocked expected): "
+                + ", ".join(
+                    f"{pl.name} {pl.delta_cards:+.1f} ({pl.actual_cards} vs {pl.expected_cards:.1f}, {pl.seven_out_losses} lost to 7s)"
+                    for pl in report.luck_stats.player_luck
+                )
+            )
+        key_snaps = [s for s in report.timeline if s.key_moment is not None]
+        key_snaps.sort(key=lambda s: abs(s.key_moment.win_prob_delta) if s.key_moment else 0.0, reverse=True)
+        if key_snaps:
+            lines.append(
+                "Biggest swings: "
+                + " | ".join(f"T{s.turn}: {s.key_moment.headline}" for s in key_snaps[:5] if s.key_moment)
+            )
+
+        # 5. Simulator Model Transparency Note
+        lines.append("")
+        lines.append("=== SIMULATOR MODEL NOTE ===")
+        lines.append(
+            "Opening placement grades and turn alternatives come from Common Random Numbers (CRN) rollouts "
+            "using deterministic builds and maritime/port trades — they do NOT simulate human-to-human table trading. "
+            "Because of that, balanced 4-5 resource self-sufficiency and matching 2:1 ports score systematically higher "
+            "than concentrated single-resource monopolies (e.g. heavy wheat) that rely on trading with humans."
+        )
+
         return snap, "\n".join(lines)
+
+    def _build_chat_messages(
+        self,
+        report: ReviewReport,
+        turn: int,
+        question: str,
+        history: Optional[list[dict[str, str]]] = None,
+    ) -> tuple[Optional[TurnSnapshot], list[dict[str, str]]]:
+        snap, ctx = self._build_turn_context(report, turn)
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": _COACH_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": f"Here is the verified simulator data for this match and Turn {turn}:\n\n{ctx}",
+            },
+            {
+                "role": "assistant",
+                "content": "Understood. I will answer strictly from this board geometry, placement data, resource scarcity, and simulator context.",
+            },
+        ]
+        if history:
+            for item in history[-10:]:
+                role = item.get("role")
+                text = str(item.get("text", "")).strip()
+                if role in ("user", "assistant") and text:
+                    messages.append({"role": role, "content": text})
+        messages.append({"role": "user", "content": f"[Anchored to Turn {turn}] {question}"})
+        return snap, messages
 
     async def _call_llm(
         self,
@@ -238,11 +632,18 @@ class CoachService:
         max_tokens: int = 2048,
         temperature: float = 0.3,
         json_mode: bool = False,
+        messages: Optional[list[dict[str, str]]] = None,
     ) -> Optional[str]:
         prov = self.active_provider
         model = self.active_model
         if prov == "none" or not model:
             return None
+
+        chat_messages = messages or [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+
         try:
             async with httpx.AsyncClient(timeout=90.0) as client:
                 if prov in ("openai", "ollama"):
@@ -254,12 +655,9 @@ class CoachService:
                     headers = {"Content-Type": "application/json"}
                     if self.api_key:
                         headers["Authorization"] = f"Bearer {self.api_key}"
-                    req_body: dict = {
+                    req_body: dict[str, Any] = {
                         "model": model,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt},
-                        ],
+                        "messages": chat_messages,
                         "temperature": temperature,
                         "max_tokens": max_tokens,
                     }
@@ -273,6 +671,8 @@ class CoachService:
 
                 if prov == "anthropic":
                     url = (self.base_url.rstrip("/") if self.base_url else "https://api.anthropic.com") + "/v1/messages"
+                    sys_text = "\n\n".join(m["content"] for m in chat_messages if m["role"] == "system")
+                    conv = [m for m in chat_messages if m["role"] in ("user", "assistant")]
                     resp = await client.post(
                         url,
                         headers={
@@ -283,8 +683,8 @@ class CoachService:
                         json={
                             "model": model,
                             "max_tokens": max_tokens,
-                            "system": system_prompt,
-                            "messages": [{"role": "user", "content": user_prompt}],
+                            "system": sys_text,
+                            "messages": conv,
                         },
                     )
                     resp.raise_for_status()
@@ -294,12 +694,19 @@ class CoachService:
 
                 if prov == "gemini":
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.api_key}"
-                    resp = await client.post(
-                        url,
-                        json={
-                            "contents": [{"parts": [{"text": f"{system_prompt}\n\n{user_prompt}"}]}],
-                        },
-                    )
+                    sys_text = "\n\n".join(m["content"] for m in chat_messages if m["role"] == "system")
+                    contents = [
+                        {
+                            "role": "model" if m["role"] == "assistant" else "user",
+                            "parts": [{"text": m["content"]}],
+                        }
+                        for m in chat_messages
+                        if m["role"] in ("user", "assistant")
+                    ]
+                    payload: dict[str, Any] = {"contents": contents}
+                    if sys_text:
+                        payload["systemInstruction"] = {"parts": [{"text": sys_text}]}
+                    resp = await client.post(url, json=payload)
                     resp.raise_for_status()
                     data = resp.json()
                     cleaned = _strip_thinking_tags(data["candidates"][0]["content"]["parts"][0]["text"])
@@ -307,6 +714,149 @@ class CoachService:
         except Exception:
             return None
         return None
+
+    async def _stream_llm_events(
+        self,
+        messages: list[dict[str, str]],
+        max_tokens: int = 2048,
+        temperature: float = 0.35,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Yield normalized {'type': 'status'|'delta', ...} events from the active LLM provider."""
+        prov = self.active_provider
+        model = self.active_model
+        if prov == "none" or not model:
+            return
+
+        stripper = _ThinkingTagStripper()
+        thinking_notified = False
+
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            if prov in ("openai", "ollama"):
+                url = (
+                    self.base_url.rstrip("/")
+                    if self.base_url
+                    else ("http://localhost:11434/v1" if prov == "ollama" else "https://api.openai.com/v1")
+                ) + "/chat/completions"
+                headers = {"Content-Type": "application/json"}
+                if self.api_key:
+                    headers["Authorization"] = f"Bearer {self.api_key}"
+                req_body = {
+                    "model": model,
+                    "messages": messages,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                    "stream": True,
+                }
+                async with client.stream("POST", url, headers=headers, json=req_body) as resp:
+                    resp.raise_for_status()
+                    async for raw_line in resp.aiter_lines():
+                        line = raw_line.strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk_obj = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        choices = chunk_obj.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+                        if reasoning and not thinking_notified:
+                            thinking_notified = True
+                            yield {"type": "status", "status": "thinking"}
+                        content = delta.get("content")
+                        if isinstance(content, str) and content:
+                            vis, is_thinking = stripper.feed(content)
+                            if is_thinking and not thinking_notified:
+                                thinking_notified = True
+                                yield {"type": "status", "status": "thinking"}
+                            if vis:
+                                yield {"type": "delta", "delta": vis}
+
+            elif prov == "anthropic":
+                url = (self.base_url.rstrip("/") if self.base_url else "https://api.anthropic.com") + "/v1/messages"
+                sys_text = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+                conv = [m for m in messages if m["role"] in ("user", "assistant")]
+                req_body = {
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "system": sys_text,
+                    "messages": conv,
+                    "stream": True,
+                }
+                headers = {
+                    "x-api-key": self.api_key,
+                    "anthropic-version": "2023-06-01",
+                    "Content-Type": "application/json",
+                }
+                async with client.stream("POST", url, headers=headers, json=req_body) as resp:
+                    resp.raise_for_status()
+                    async for raw_line in resp.aiter_lines():
+                        line = raw_line.strip()
+                        if not line.startswith("data:"):
+                            continue
+                        try:
+                            ev = json.loads(line[5:].strip())
+                        except json.JSONDecodeError:
+                            continue
+                        if ev.get("type") == "content_block_delta":
+                            d = ev.get("delta") or {}
+                            if d.get("type") == "thinking_delta" and not thinking_notified:
+                                thinking_notified = True
+                                yield {"type": "status", "status": "thinking"}
+                            elif d.get("type") == "text_delta" and isinstance(d.get("text"), str):
+                                vis, is_thinking = stripper.feed(d["text"])
+                                if is_thinking and not thinking_notified:
+                                    thinking_notified = True
+                                    yield {"type": "status", "status": "thinking"}
+                                if vis:
+                                    yield {"type": "delta", "delta": vis}
+
+            elif prov == "gemini":
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse&key={self.api_key}"
+                sys_text = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+                contents = [
+                    {
+                        "role": "model" if m["role"] == "assistant" else "user",
+                        "parts": [{"text": m["content"]}],
+                    }
+                    for m in messages
+                    if m["role"] in ("user", "assistant")
+                ]
+                payload: dict[str, Any] = {"contents": contents}
+                if sys_text:
+                    payload["systemInstruction"] = {"parts": [{"text": sys_text}]}
+                async with client.stream("POST", url, json=payload) as resp:
+                    resp.raise_for_status()
+                    async for raw_line in resp.aiter_lines():
+                        line = raw_line.strip()
+                        if not line.startswith("data:"):
+                            continue
+                        try:
+                            ev = json.loads(line[5:].strip())
+                        except json.JSONDecodeError:
+                            continue
+                        cands = ev.get("candidates") or []
+                        if not cands:
+                            continue
+                        parts = (cands[0].get("content") or {}).get("parts") or []
+                        for part in parts:
+                            txt = part.get("text")
+                            if isinstance(txt, str) and txt:
+                                vis, is_thinking = stripper.feed(txt)
+                                if is_thinking and not thinking_notified:
+                                    thinking_notified = True
+                                    yield {"type": "status", "status": "thinking"}
+                                if vis:
+                                    yield {"type": "delta", "delta": vis}
+
+        tail = stripper.flush()
+        if tail:
+            yield {"type": "delta", "delta": tail}
 
     def _build_chat_board_context(
         self,
@@ -497,24 +1047,24 @@ class CoachService:
         if missed_here:
             qs.append("What trade could I have offered instead of going to the bank or passing?")
         if snap and snap.phase == "setup":
-            qs.append("How did my opening placements compare to the top alternatives?")
+            qs.append("Compare my opening placements vs the engine's top spot resource by resource.")
         if len(qs) < 3:
-            qs.append("What was the strongest engine alternative on this turn?")
+            qs.append("What was the strongest engine alternative on this turn and why?")
         if len(qs) < 3:
             qs.append("How much did dice luck vs decision-making affect this game?")
         if len(qs) < 3:
             qs.append("Who was the real table leader at this point and why?")
         return qs[:3]
 
-    async def answer_question(self, report: ReviewReport, turn: int, question: str) -> CoachResponse:
-        snap, ctx = self._build_turn_context(report, turn)
-        system = (
-            "You are an expert 4-player Settlers of Catan coach reviewing a completed match. "
-            "Ground EVERY claim strictly in the provided simulator numbers, win probabilities, "
-            "public hand beliefs, trade lifecycles, and chat log. Be concise (3-5 sentences), "
-            "concrete, and focused on 4-player table equity and decision quality."
-        )
-        llm_reply = await self._call_llm(system, f"{ctx}\n\nStudent Question: {question}")
+    async def answer_question(
+        self,
+        report: ReviewReport,
+        turn: int,
+        question: str,
+        history: Optional[list[dict[str, str]]] = None,
+    ) -> CoachResponse:
+        snap, messages = self._build_chat_messages(report, turn, question, history)
+        llm_reply = await self._call_llm(_COACH_SYSTEM_PROMPT, question, messages=messages)
         if llm_reply:
             return CoachResponse(
                 turn=turn,
@@ -530,6 +1080,59 @@ class CoachService:
             mode="local_engine",
             suggested_questions=self.suggested_questions_for_turn(report, turn),
         )
+
+    async def stream_answer_question(
+        self,
+        report: ReviewReport,
+        turn: int,
+        question: str,
+        history: Optional[list[dict[str, str]]] = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream SSE events: status ('thinking'), visible text deltas, and final 'done' metadata."""
+        snap, messages = self._build_chat_messages(report, turn, question, history)
+        suggested = self.suggested_questions_for_turn(report, turn)
+
+        if self.mode == "llm":
+            collected: list[str] = []
+            try:
+                async for ev in self._stream_llm_events(messages):
+                    if ev["type"] == "status":
+                        yield ev
+                    elif ev["type"] == "delta" and ev.get("delta"):
+                        collected.append(ev["delta"])
+                        yield ev
+                full = "".join(collected).strip()
+                if full:
+                    yield {
+                        "type": "done",
+                        "turn": turn,
+                        "mode": "llm",
+                        "answer": full,
+                        "suggested_questions": suggested,
+                    }
+                    return
+            except Exception:
+                # If partial text was already streamed before disconnect/error, preserve it cleanly
+                partial = "".join(collected).strip()
+                if partial:
+                    yield {
+                        "type": "done",
+                        "turn": turn,
+                        "mode": "llm",
+                        "answer": partial,
+                        "suggested_questions": suggested,
+                    }
+                    return
+
+        fallback = self._local_answer(report, snap, question)
+        yield {"type": "delta", "delta": fallback}
+        yield {
+            "type": "done",
+            "turn": turn,
+            "mode": "local_engine",
+            "answer": fallback,
+            "suggested_questions": suggested,
+        }
 
     def _local_answer(self, report: ReviewReport, snap: Optional[TurnSnapshot], question: str) -> str:
         low = question.lower()

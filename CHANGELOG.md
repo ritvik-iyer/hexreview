@@ -1,0 +1,62 @@
+# Changelog
+
+All notable changes to **CatanReview** (backend, web app, and passive Chrome MV3 extension) are documented here in reverse chronological order.
+
+## [0.2.4] - 2027-01-01
+
+### Added
+- **Streaming Coach LLM responses (SSE):** Added `POST /api/matches/{match_id}/coach/stream` with token-by-token streaming for Ollama, OpenAI, Anthropic, and Gemini, plus a **Stop** button (`AbortController`) in the Ask Coach tab.
+- **Stateful thinking-tag stream stripper:** Added `_ThinkingTagStripper` in `backend/catan_review/coach.py` to strip `<think>...</think>` and `<|channel>thought...<channel|>` blocks cleanly across split streaming chunks and surface `"Thinking..."` status for `delta.reasoning` / `delta.reasoning_content` tokens without leaking reasoning traces.
+- **Multi-turn Coach memory:** Extended `CoachRequest` with optional `history` (`CoachChatMessage[]`) so follow-up questions in the Ask Coach tab preserve conversation context.
+- **Versioned Changelog:** Added this `CHANGELOG.md` to track fixes and releases by named version.
+
+### Changed
+- **Deeply grounded Coach context & prompt:** Rebuilt `CoachService._build_turn_context()` and the Coach system prompt to include full board resource scarcity pips, exact hex-intersection notation (e.g., `9-5-10 -> V14 [9-ore / 5-wheat / 10-wood = 11 pips]`), coastal port adjacency, all 8 Opening Draft picks plus top CRN alternatives, a notable high-pip intersection directory, per-player per-resource pip production, turn actions, match-wide key moments/dice luck, and an explicit simulator transparency note explaining that CRN rollouts omit human-to-human trade negotiation.
+
+### Fixed
+- **Ask Coach chat box overlay bug:** Refactored `CoachChat` layout into a dedicated flex shell (`.coach-chat-shell`) with an independently scrolling `.chat-feed` (`min-height: 0; overflow-y: auto`), auto-scroll to latest message, and a permanently docked opaque `.chat-form` footer so the input bar can never overlap message bubbles. Also fixed match switching to reset chat state and abort active streams cleanly.
+
+## [0.2.3] - 2027-01-01 (`500f929`)
+
+### Fixed
+- **Premature match truncation after Turn 10:** Removed unverified `frameType === 43` from `isGameOver` in `extension/src/ws_protocol.ts`; restricted completion strictly to verified `endGameState`, `turnState === 3`, or `gameLogState` entries with `text.type === 45`.
+- **Silent frame dropping on active games:** Filtered `socket_close` strictly to `activeGameSocketUrl` (`>= 8` gameplay events), resumed recording whenever real gameplay diffs arrive after a spurious or reconnect completion, allowed automatic re-sync when additional frames arrive, and restricted DOM `/won the game/i` completion strictly to `entry.kind === "log"` (never player chat).
+- **`Extension context invalidated` errors:** Added `isContextValid()` guards, safe `chrome.storage.*`/`chrome.runtime.*` wrappers, and listener/`MutationObserver` teardown in `extension/src/content.ts` so reloading the extension while a `colonist.io` tab is open exits cleanly.
+- **Hidden VP & exact winner parsing:** Added `45: "game_winner"` to `COLONIST_SCHEMA_MAP["game_log_types"]` and upgraded `_emit_game_over` (plus standalone non-diff `endGameState` frames) in `backend/catan_review/colonist_adapter.py` to resolve exact winners and revealed hidden VPs from `endGameState.players`.
+
+## [0.2.2] - 2027-01-01 (`779cd73`)
+
+### Fixed
+- **Ghost `"Recording"` lobby card in extension popup:** Kept pre-snapshot lobby WebSocket frames strictly in memory (never persisting to `chrome.storage.local` until a real board snapshot arrives) and added `pruneStaleLobbyEntries()` to clean up leftover `no snapshot · Recording` cards.
+- **Auto-sync storage race:** Waited for the `chrome.storage.local.set` callback before sending `AUTO_SYNC_MATCH`, mirrored `syncStatus`/`syncedMatchId`/`syncedAt` from `chrome.storage.onChanged`, and prevented trailing frames from clobbering synced status.
+- **Opening Draft turns & final setup road:** Updated `_parse_colonist_live_ws` to assign sequential turns `0..7` to the 8 snake-draft picks (main phase starting at `turn = 8`), emit setup pieces *before* the `turnState >= 1` transition so the 8th free setup road is never mis-classified as paid, and sync `prev_turn_color` before rolls to eliminate phantom `end_turn` events.
+
+### Changed
+- **Opening Draft UI clarity:** Updated `HexBoard`, `TurnInspector`, and `WinProbChart` to label `Opening Draft · Pick #N (Player)`, render all matching placement cards per turn with player names, and toggle the **Draft** button between Pick #1 and the last setup pick.
+
+## [0.2.1] - 2027-01-01 (`1d6826b`)
+
+### Fixed
+- **`document_start` WS hook handshake deadlock:** Extracted `extension/src/ws_hook_core.ts` so `ws_hook.js` posts decoded frames immediately without blocking on `CONTENT_READY_SOURCE`, while retaining an early replay buffer for late-attaching content scripts.
+- **Fragile `Proxy(WebSocket)` & socket filtering:** Replaced `Proxy(WebSocket)` with a plain strictly read-only constructor wrapper (`ws.send` untouched) and observed any `ws:`/`wss:` socket opened on `colonist.io`.
+- **Resilient MessagePack decoding:** Added `extension/src/ws_decode.ts` with `decodeMulti` fallback, `BigInt`/`Map`/`Uint8Array`/`ExtData` sanitization, and hex-prefix error reporting.
+- **Adapter robustness:** Updated `backend/catan_review/colonist_adapter.py` to recognize structural `gameState.mapState.tileHexStates` snapshots and ignore sea tiles (`type == 8`).
+
+### Added
+- **Live capture diagnostics:** Added unique timestamped session IDs for bot matches, `<img alt="...">` DOM log extraction, popup live hook-status banner (`Refresh Tab` button when detached), and per-match diagnostic hints.
+
+## [0.2.0] - 2027-01-01 (`a0cc8bd`, `67a2f49`, `6f17b10`)
+
+### Added
+- **Live Colonist.io MessagePack adapter (`a0cc8bd`):** Added `_parse_colonist_live_ws`, exact 19/54/72/9 coordinate bijection, dynamic 12-color mapping, dev card IDs (`13=monopoly, 14=road_building, 15=year_of_plenty`), zero-export auto-sync, and `capture_warning` banner.
+- **LLM board-context table-talk analysis (`67a2f49`):** Replaced keyword regexes with `CoachService.analyze_table_talk()` and `POST /api/matches/{id}/analyze-social`.
+- **Gemma 4 / Qwen 3.8 Ollama support (`6f17b10`):** Prioritized `gemma4:26b`, `qwen3.8:27b`, `gemma4:31b`, `gemma4:12b`, and `qwen3.5:9b`, added thinking-tag stripping, `json_mode=True`, and bumped timeouts/token budgets.
+
+### Changed
+- **Clean DB & unbiased math (`67a2f49`):** Removed dummy DB seeding (`make reset-db`), upgraded `beliefs.py` to probability-weighted Bayesian worlds, fixed hidden dev-card accounting in `engine.py`, replaced heuristic win probs with Weibull competing-risks `analytical_win_probs()` and CRN post-draft grading, implemented robber-aware `compute_dice_luck()`, and switched scores to Equity-Preserved Accuracy `100 * exp(-7.5 * mean_equity_loss)`.
+
+## [0.1.0] - 2026-12-31 (`2cf6ea3`, `3c7fc10`)
+
+### Added
+- **Initial CatanReview platform (`2cf6ea3`):** FastAPI backend, deterministic 4-player base Catan engine, React/Vite interactive replay UI, passive Chrome MV3 extension, and test fixtures.
+- **Developer workflow & Match Library (`3c7fc10`):** Added single-terminal `make start`/`make stop`/`make fresh-install`, SQLite match persistence, collapsible Match Library sidebar, and multi-account filtering.

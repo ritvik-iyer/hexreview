@@ -202,3 +202,104 @@ def test_thinking_tags_and_ollama_model_preference():
     assert _pick_preferred_ollama_model(["qwen2.5:7b", "gemma4:12b", "gemma4:26b"]) == "gemma4:26b"
     assert _pick_preferred_ollama_model(["qwen2.5:7b", "qwen3.8:27b"]) == "qwen3.8:27b"
     assert _pick_preferred_ollama_model(["llama3.1:8b", "qwen3.5:9b"]) == "qwen3.5:9b"
+
+
+def test_thinking_tag_stripper_handles_split_streaming_chunks():
+    from catan_review.coach import _ThinkingTagStripper
+
+    # Split <think>...</think> across tiny 2-3 character chunks
+    stripper = _ThinkingTagStripper()
+    qwen_stream = "<think>Check 9-5-10 wheat/ore balance.</think>\n\nThe 9-5-10 wins on ore."
+    out_parts: list[str] = []
+    saw_thinking = False
+    for i in range(0, len(qwen_stream), 3):
+        vis, is_t = stripper.feed(qwen_stream[i : i + 3])
+        if is_t:
+            saw_thinking = True
+        if vis:
+            out_parts.append(vis)
+    out_parts.append(stripper.flush())
+    assert saw_thinking is True
+    assert "".join(out_parts) == "The 9-5-10 wins on ore."
+
+    # Split Gemma 4 <|channel>thought...<channel|> across tiny chunks
+    g_stripper = _ThinkingTagStripper()
+    gemma_stream = "<|channel>thought\nCompare ports.<channel|>\nUse the 2:1 port."
+    g_parts: list[str] = []
+    g_thinking = False
+    for i in range(0, len(gemma_stream), 2):
+        vis, is_t = g_stripper.feed(gemma_stream[i : i + 2])
+        if is_t:
+            g_thinking = True
+        if vis:
+            g_parts.append(vis)
+    g_parts.append(g_stripper.flush())
+    assert g_thinking is True
+    assert "".join(g_parts) == "Use the 2:1 port."
+
+
+def test_coach_context_includes_board_scarcity_placements_and_transparency():
+    trace = MatchTrace.model_validate_json((FIXTURES_DIR / "sample_4p_match.json").read_text())
+    report = analyze_match(trace)
+    coach = CoachService()
+    snap, ctx = coach._build_turn_context(report, 0)
+    assert snap is not None
+    assert "BOARD RESOURCE SCARCITY" in ctx
+    assert "NOTABLE HIGH-PIP INTERSECTIONS" in ctx
+    assert "OPENING DRAFT (All 8 Snake-Draft Picks)" in ctx
+    assert "Pick #1" in ctx and "Pick #8" in ctx
+    assert "pips:" in ctx
+    assert "do NOT simulate human-to-human table trading" in ctx
+    # Verify exact vertex notation format V<id> [... = <N> pips]
+    assert "V" in ctx and "pips]" in ctx
+
+
+def test_coach_stream_answer_question_offline_and_mocked_llm(monkeypatch):
+    trace = MatchTrace.model_validate_json((FIXTURES_DIR / "sample_4p_match.json").read_text())
+    report = analyze_match(trace)
+
+    # 1. Offline fallback streams delta + done with local_engine mode
+    monkeypatch.setenv("LLM_PROVIDER", "none")
+    offline = CoachService()
+
+    async def collect_offline():
+        return [ev async for ev in offline.stream_answer_question(report, 0, "How were my opening placements?")]
+
+    off_events = asyncio.run(collect_offline())
+    assert any(e["type"] == "delta" and len(e["delta"]) > 10 for e in off_events)
+    assert off_events[-1]["type"] == "done"
+    assert off_events[-1]["mode"] == "local_engine"
+
+    # 2. Mocked LLM streams status('thinking'), multi-chunk deltas, and receives multi-turn history
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("LLM_MODEL", "gemma4:26b")
+    mock_coach = CoachService()
+    seen_messages: list[dict] = []
+
+    async def fake_stream(messages, max_tokens=2048, temperature=0.35):
+        seen_messages.extend(messages)
+        yield {"type": "status", "status": "thinking"}
+        yield {"type": "delta", "delta": "Your pick lacked "}
+        yield {"type": "delta", "delta": "ore and brick."}
+
+    monkeypatch.setattr(mock_coach, "_stream_llm_events", fake_stream)
+    history = [
+        {"role": "user", "text": "Why was my placement bad?"},
+        {"role": "assistant", "text": "Compare the resource balance."},
+    ]
+
+    async def collect_mock():
+        return [
+            ev
+            async for ev in mock_coach.stream_answer_question(
+                report, 0, "Specifically what about wheat?", history=history
+            )
+        ]
+
+    evs = asyncio.run(collect_mock())
+    assert evs[0] == {"type": "status", "status": "thinking"}
+    assert [e["delta"] for e in evs if e["type"] == "delta"] == ["Your pick lacked ", "ore and brick."]
+    assert evs[-1]["type"] == "done"
+    assert evs[-1]["mode"] == "llm"
+    assert evs[-1]["answer"] == "Your pick lacked ore and brick."
+    assert any(m["content"] == "Why was my placement bad?" for m in seen_messages)

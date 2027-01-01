@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { askCoach } from "../api";
+import React, { useEffect, useRef, useState } from "react";
+import { type CoachHistoryItem, askCoachStream } from "../api";
 
 interface CoachMessage {
   id: number;
@@ -7,6 +7,8 @@ interface CoachMessage {
   turn: number;
   text: string;
   mode?: "llm" | "local_engine";
+  streaming?: boolean;
+  status?: string;
 }
 
 interface CoachChatProps {
@@ -28,34 +30,143 @@ export const CoachChat: React.FC<CoachChatProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const abortRef = useRef<AbortController | null>(null);
+  const feedBottomRef = useRef<HTMLDivElement | null>(null);
+  const idCounterRef = useRef(1);
+
+  // Reset conversation and cancel any in-flight stream when switching matches
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setMessages([]);
+    setStarters(defaultStarters);
+    setInput("");
+    setLoading(false);
+    setError(null);
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, [matchId]);
+
+  useEffect(() => {
+    if (messages.length === 0) {
+      setStarters(defaultStarters);
+    }
+  }, [defaultStarters, messages.length]);
+
+  useEffect(() => {
+    feedBottomRef.current?.scrollIntoView({ block: "end" });
+  }, [messages]);
+
+  const stopStreaming = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setLoading(false);
+    setMessages((prev) =>
+      prev.map((m) => (m.streaming ? { ...m, streaming: false, status: undefined } : m))
+    );
+  };
+
   const submitQuestion = async (question: string) => {
     const q = question.trim();
     if (!q || loading) return;
+
+    const history: CoachHistoryItem[] = messages
+      .filter((m) => m.text.trim().length > 0 && !m.streaming)
+      .slice(-10)
+      .map((m) => ({ role: m.role, text: m.text }));
+
+    const userMsgId = idCounterRef.current++;
+    const assistantMsgId = idCounterRef.current++;
+    const anchoredTurn = currentTurn;
+
     setError(null);
     setInput("");
+    setLoading(true);
     setMessages((prev) => [
       ...prev,
-      { id: Date.now(), role: "user", turn: currentTurn, text: q },
+      { id: userMsgId, role: "user", turn: anchoredTurn, text: q },
+      {
+        id: assistantMsgId,
+        role: "assistant",
+        turn: anchoredTurn,
+        text: "",
+        mode: coachMode,
+        streaming: true,
+        status: `Analyzing Turn ${anchoredTurn}...`,
+      },
     ]);
-    setLoading(true);
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     try {
-      const resp = await askCoach(matchId, currentTurn, q);
-      setMessages((prev) => [
-        ...prev,
+      await askCoachStream(
+        matchId,
+        anchoredTurn,
+        q,
+        history,
         {
-          id: Date.now() + 1,
-          role: "assistant",
-          turn: resp.turn,
-          text: resp.answer,
-          mode: resp.mode,
+          onStatus: (status) => {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId && !m.text
+                  ? { ...m, status: status === "thinking" ? "Thinking..." : status }
+                  : m
+              )
+            );
+          },
+          onDelta: (delta) => {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId
+                  ? { ...m, text: m.text + delta, status: undefined }
+                  : m
+              )
+            );
+          },
+          onDone: (resp) => {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId
+                  ? {
+                      ...m,
+                      turn: resp.turn,
+                      text: resp.answer || m.text || "No response returned.",
+                      mode: resp.mode,
+                      streaming: false,
+                      status: undefined,
+                    }
+                  : m
+              )
+            );
+            if (resp.suggested_questions?.length) {
+              setStarters(resp.suggested_questions);
+            }
+          },
         },
-      ]);
-      if (resp.suggested_questions?.length) {
-        setStarters(resp.suggested_questions);
-      }
+        controller.signal
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not reach coach endpoint.");
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantMsgId
+              ? { ...m, streaming: false, status: undefined }
+              : m
+          )
+        );
+      } else {
+        setError(err instanceof Error ? err.message : "Could not reach coach endpoint.");
+        setMessages((prev) =>
+          prev.filter((m) => !(m.id === assistantMsgId && !m.text))
+        );
+      }
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
       setLoading(false);
     }
   };
@@ -66,31 +177,33 @@ export const CoachChat: React.FC<CoachChatProps> = ({
   };
 
   return (
-    <div className="inspector-body" style={{ display: "flex", flexDirection: "column", minHeight: 420 }}>
-      <div className="coach-anchor">
-        <span>Anchored to Turn {currentTurn}</span>
-        <span>{coachMode === "llm" ? "LLM + Engine" : "Local Engine"}</span>
+    <div className="coach-chat-shell">
+      <div className="coach-top-strip">
+        <div className="coach-anchor">
+          <span>Anchored to Turn {currentTurn}</span>
+          <span>{coachMode === "llm" ? "LLM + Engine" : "Local Engine"}</span>
+        </div>
+
+        <div className="starter-questions">
+          {starters.slice(0, 3).map((q, i) => (
+            <button
+              key={`${i}-${q}`}
+              id={`coach-starter-${i}`}
+              type="button"
+              className="starter-btn"
+              onClick={() => submitQuestion(q)}
+              disabled={loading}
+            >
+              {q}
+            </button>
+          ))}
+        </div>
       </div>
 
-      <div className="starter-questions">
-        {starters.slice(0, 3).map((q, i) => (
-          <button
-            key={`${i}-${q}`}
-            id={`coach-starter-${i}`}
-            type="button"
-            className="starter-btn"
-            onClick={() => submitQuestion(q)}
-            disabled={loading}
-          >
-            {q}
-          </button>
-        ))}
-      </div>
-
-      <div className="chat-feed">
+      <div className="chat-feed" role="log" aria-live="polite">
         {messages.length === 0 ? (
           <div className="coach-note-box" style={{ color: "var(--muted)" }}>
-            Ask about this turn&apos;s trades, robber targeting, opening placements, engine alternatives, or dice luck. Responses are grounded directly in simulator output.
+            Ask about opening placements (e.g., comparing specific hex numbers like 9-5-10 vs your pick), resource scarcity, trades, robber targeting, or dice luck. Responses stream live and stay grounded in the board geometry and simulator data.
           </div>
         ) : (
           messages.map((m) => (
@@ -100,18 +213,25 @@ export const CoachChat: React.FC<CoachChatProps> = ({
                   Coach · Turn {m.turn} · {m.mode === "llm" ? "LLM" : "Deterministic Engine"}
                 </div>
               )}
-              {m.text}
+              {m.text ? (
+                <>
+                  {m.text}
+                  {m.streaming && <span className="stream-cursor" aria-hidden="true" />}
+                </>
+              ) : (
+                <span className="msg-status">{m.status ?? "Analyzing..."}</span>
+              )}
             </div>
           ))
         )}
-        {loading && (
-          <div className="msg assistant" style={{ color: "var(--muted)" }}>
-            Analyzing Turn {currentTurn}...
-          </div>
-        )}
+        <div ref={feedBottomRef} />
       </div>
 
-      {error && <div className="error-box">{error}</div>}
+      {error && (
+        <div className="coach-error-wrap">
+          <div className="error-box">{error}</div>
+        </div>
+      )}
 
       <form className="chat-form" onSubmit={handleSubmit}>
         <input
@@ -123,14 +243,25 @@ export const CoachChat: React.FC<CoachChatProps> = ({
           onChange={(e) => setInput(e.target.value)}
           disabled={loading}
         />
-        <button
-          id="coach-send-btn"
-          type="submit"
-          className="btn btn-primary"
-          disabled={loading || !input.trim()}
-        >
-          Ask
-        </button>
+        {loading ? (
+          <button
+            id="coach-stop-btn"
+            type="button"
+            className="btn btn-secondary"
+            onClick={stopStreaming}
+          >
+            Stop
+          </button>
+        ) : (
+          <button
+            id="coach-send-btn"
+            type="submit"
+            className="btn btn-primary"
+            disabled={!input.trim()}
+          >
+            Ask
+          </button>
+        )}
       </form>
     </div>
   );
