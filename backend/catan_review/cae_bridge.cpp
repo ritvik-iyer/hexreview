@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +30,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -43,6 +45,22 @@ constexpr std::size_t at(int i) noexcept { return static_cast<std::size_t>(i); }
 
 constexpr std::uint64_t mix64(std::uint64_t a, std::uint64_t b) noexcept {
   return a * 0x9e3779b97f4a7c15ULL + b + 0x632be59bd9b4e019ULL;
+}
+
+void shuffle_undrawn(cae::Game& game, cae::Rng& rng) noexcept {
+  for (int i = game.dev_deck_size - 1; i > game.dev_deck_next; --i) {
+    const int j = game.dev_deck_next + rng.below(i - game.dev_deck_next + 1);
+    std::swap(game.dev_deck[at(i)], game.dev_deck[at(j)]);
+  }
+}
+
+int calc_chunks(int n_items, int item_playouts, int num_threads, int min_chunk_playouts = 16) noexcept {
+  if (n_items <= 0 || num_threads <= 1) return 1;
+  const int target_jobs = num_threads * 3;
+  if (n_items >= target_jobs) return 1;
+  const int needed = (target_jobs + n_items - 1) / n_items;
+  const int max_by_playouts = std::max(1, item_playouts / std::max(1, min_chunk_playouts));
+  return std::max(1, std::min(needed, max_by_playouts));
 }
 
 char* dup_cstr(const std::string& s) {
@@ -62,8 +80,9 @@ std::vector<cae::ZooBot> get_elites_copy() {
   return g_elites;
 }
 
-// Execute `count` independent jobs across `num_threads` worker threads while
-// firing `cb` periodically ONLY on the calling thread.
+// Execute `count` independent jobs across `num_threads` workers while firing `cb`
+// strictly on the calling thread (Python/GIL-safe). When `cb == nullptr`, the
+// calling thread participates directly as a worker with zero polling/sleep latency.
 template <typename Fn>
 void run_parallel_jobs(int count, int num_threads, const char* stage, ProgressCb cb, void* ctx, Fn&& fn) {
   if (count <= 0) {
@@ -72,42 +91,68 @@ void run_parallel_jobs(int count, int num_threads, const char* stage, ProgressCb
   }
   const int workers = std::max(1, std::min(num_threads, count));
   std::atomic<int> next_job{0};
-  std::atomic<int> completed{0};
 
   if (workers == 1) {
     for (int i = 0; i < count; ++i) {
       fn(i);
-      const int done = completed.fetch_add(1) + 1;
-      if (cb) cb(stage, done, count, ctx);
+      if (cb) cb(stage, i + 1, count, ctx);
     }
     return;
   }
+
+  if (!cb) {
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<std::size_t>(workers - 1));
+    auto worker_loop = [&]() {
+      while (true) {
+        const int idx = next_job.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= count) break;
+        fn(idx);
+      }
+    };
+    for (int t = 1; t < workers; ++t) {
+      pool.emplace_back(worker_loop);
+    }
+    worker_loop();
+    for (auto& th : pool) th.join();
+    return;
+  }
+
+  std::atomic<int> completed{0};
+  std::mutex done_mu;
+  std::condition_variable done_cv;
 
   std::vector<std::thread> pool;
   pool.reserve(static_cast<std::size_t>(workers));
   for (int t = 0; t < workers; ++t) {
     pool.emplace_back([&]() {
       while (true) {
-        const int idx = next_job.fetch_add(1);
+        const int idx = next_job.fetch_add(1, std::memory_order_relaxed);
         if (idx >= count) break;
         fn(idx);
-        completed.fetch_add(1);
+        if (completed.fetch_add(1, std::memory_order_release) + 1 >= count) {
+          std::lock_guard<std::mutex> lk(done_mu);
+          done_cv.notify_one();
+        }
       }
     });
   }
 
   int last_reported = -1;
   while (true) {
-    const int done = completed.load();
-    if (cb && done != last_reported) {
+    const int done = completed.load(std::memory_order_acquire);
+    if (done != last_reported) {
       cb(stage, done, count, ctx);
       last_reported = done;
     }
     if (done >= count) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    std::unique_lock<std::mutex> lk(done_mu);
+    done_cv.wait_for(lk, std::chrono::milliseconds(25), [&]() {
+      return completed.load(std::memory_order_acquire) >= count;
+    });
   }
   for (auto& th : pool) th.join();
-  if (cb && last_reported < count) cb(stage, count, count, ctx);
+  if (last_reported < count) cb(stage, count, count, ctx);
 }
 
 std::array<cae::Cards, cae::kMaxPlayers> parse_known(const json& j) {
@@ -218,6 +263,7 @@ struct RoadEvalResult {
   int played_edge = -1;
   double best_win_prob = 0.0;
   double played_win_prob = 0.0;
+  double paired_loss = 0.0;
   double paired_err = 0.0;
   cae::WinCounts played_counts;
   cae::WinCounts best_counts;
@@ -240,8 +286,7 @@ RoadEvalResult eval_setup_roads_paired(const cae::Game& before, int seat, int no
   std::vector<std::vector<std::uint8_t>> won_vecs(static_cast<std::size_t>(n_edges));
   const cae::ZooBot fallback = cae::hard_bot();
 
-  // Chunk playouts across threads if multiple threads are available
-  const int chunks = std::max(1, std::min(num_threads, 4));
+  const int chunks = calc_chunks(n_edges, road_playouts, num_threads, 16);
   const int total_jobs = n_edges * chunks;
   std::vector<cae::WinCounts> chunk_counts(static_cast<std::size_t>(total_jobs));
   std::vector<std::vector<std::uint8_t>> chunk_won(static_cast<std::size_t>(total_jobs));
@@ -263,6 +308,7 @@ RoadEvalResult eval_setup_roads_paired(const cae::Game& before, int seat, int no
       cae::Rng rng(mix64(seed, static_cast<std::uint64_t>(i)));
       cae::ZooTable t;
       t.game = after_road;
+      shuffle_undrawn(t.game, rng);
       t.memory.sync(t.game);
       for (int s = 0; s < t.game.player_count; ++s) {
         t.bots[at(s)] = pool.empty() ? fallback : pool[at(rng.below(static_cast<int>(pool.size())))];
@@ -298,18 +344,21 @@ RoadEvalResult eval_setup_roads_paired(const cae::Game& before, int seat, int no
   if (played_idx >= 0) {
     res.played_counts = counts[at(played_idx)];
     res.played_win_prob = counts[at(played_idx)].share(seat);
+    res.paired_loss = res.best_win_prob - res.played_win_prob;
     res.paired_err = paired_se(won_vecs[at(best_idx)], won_vecs[at(played_idx)]);
   } else {
     res.played_edge = res.best_edge;
     res.played_counts = res.best_counts;
     res.played_win_prob = res.best_win_prob;
+    res.paired_loss = 0.0;
     res.paired_err = 0.0;
   }
   return res;
 }
 
 // Parallelized Successive Halving opening settlement review (exact same semantics as
-// cae::SetupReview, parallelized across live candidates so all CPU cores stay busy).
+// cae::SetupReview, parallelized across live candidates and dynamically chunked so
+// all CPU cores stay busy on both 4-core and 16-core machines).
 json run_parallel_setup_pick(const cae::Game& before, int played_node, int played_edge, int first_playouts,
                              int finalists, int confirm_playouts, int road_playouts, std::uint64_t seed,
                              std::span<const cae::ZooBot> pool, int num_threads,
@@ -352,8 +401,7 @@ json run_parallel_setup_pick(const cae::Game& before, int played_node, int playe
     const int count = first_playouts << round;
     const int n_live = static_cast<int>(live.size());
 
-    // Parallelize across live candidates (and chunk if fewer candidates than threads)
-    const int chunks = (n_live < num_threads) ? std::max(1, num_threads / std::max(1, n_live)) : 1;
+    const int chunks = calc_chunks(n_live, count, num_threads, 16);
     const int total_jobs = n_live * chunks;
     std::vector<cae::WinCounts> job_wc(static_cast<std::size_t>(total_jobs));
 
@@ -395,12 +443,16 @@ json run_parallel_setup_pick(const cae::Game& before, int played_node, int playe
   // For `played_idx`, also apply the player's actual `played_edge` (when legal) so
   // `played_win_prob` and `timeline_win_probs` reflect their exact (settlement, road)
   // decision and match 100% identically.
+  // For non-played finalists, observe the exact setup road chosen on step 1 of each
+  // MAP-Elites playout (bit-for-bit identical simulation, zero extra playouts!).
   std::vector<int> live = alive_indices();
   const int n_live = static_cast<int>(live.size());
-  const int chunks = std::max(1, std::min(num_threads, 4));
-  const int total_jobs = n_live * chunks;
+  const int conf_chunks = calc_chunks(n_live, confirm_playouts, num_threads, 24);
+  const int total_jobs = n_live * conf_chunks;
   std::vector<cae::WinCounts> conf_wc(static_cast<std::size_t>(total_jobs));
   std::vector<std::vector<std::uint8_t>> conf_won(static_cast<std::size_t>(total_jobs));
+  std::vector<std::array<int, cae::kEdgeCount>> conf_road_picks(static_cast<std::size_t>(total_jobs));
+  std::vector<std::array<int, cae::kEdgeCount>> conf_road_wins(static_cast<std::size_t>(total_jobs));
   constexpr int kConfirmFirst = 1 << 24;
   const cae::ZooBot fallback = cae::hard_bot();
 
@@ -415,51 +467,99 @@ json run_parallel_setup_pick(const cae::Game& before, int played_node, int playe
   }
 
   run_parallel_jobs(total_jobs, num_threads, nullptr, nullptr, nullptr, [&](int job_id) {
-    const int k = job_id / chunks;
-    const int c = job_id % chunks;
-    const int start_off = (confirm_playouts * c) / chunks;
-    const int end_off = (confirm_playouts * (c + 1)) / chunks;
+    const int k = job_id / conf_chunks;
+    const int c = job_id % conf_chunks;
+    const int start_off = (confirm_playouts * c) / conf_chunks;
+    const int end_off = (confirm_playouts * (c + 1)) / conf_chunks;
     const int cand_idx = live[at(k)];
+    const bool apply_played_road = (cand_idx == played_idx && played_edge_valid);
     cae::Game g = before;
     (void)g.build_settlement(seat, candidates[at(cand_idx)].node);
-    if (cand_idx == played_idx && played_edge_valid) {
+    if (apply_played_road) {
       (void)g.build_road(seat, played_edge);
     }
 
     cae::WinCounts local_wc;
     std::vector<std::uint8_t> local_won;
     local_won.reserve(static_cast<std::size_t>(end_off - start_off));
+    std::array<int, cae::kEdgeCount> local_rpicks{};
+    std::array<int, cae::kEdgeCount> local_rwins{};
+
     for (int i = start_off; i < end_off; ++i) {
       cae::Rng rng(mix64(seed, static_cast<std::uint64_t>(kConfirmFirst + i)));
       cae::ZooTable t;
       t.game = g;
+      shuffle_undrawn(t.game, rng);
       t.memory.sync(t.game);
       for (int s = 0; s < t.game.player_count; ++s) {
         t.bots[at(s)] = pool.empty() ? fallback : pool[at(rng.below(static_cast<int>(pool.size())))];
       }
-      const int winner = cae::play_out_zoo(t, rng).winner;
+      int first_road = -1;
+      int winner = -1;
+      if (!apply_played_road && !t.game.game_over) {
+        const cae::EdgeMask before_roads = t.game.players[at(seat)].roads;
+        (void)cae::play_zoo_step(t, rng);
+        const cae::EdgeMask added{
+            t.game.players[at(seat)].roads.lo & ~before_roads.lo,
+            t.game.players[at(seat)].roads.hi & ~before_roads.hi,
+        };
+        cae::for_each_edge(added, [&](int e) {
+          if (first_road < 0) first_road = e;
+        });
+        winner = t.game.game_over ? t.game.winner : cae::play_out_zoo(t, rng, 39'999).winner;
+      } else {
+        winner = t.game.game_over ? t.game.winner : cae::play_out_zoo(t, rng).winner;
+      }
+
       ++local_wc.playouts;
       if (winner >= 0) {
         ++local_wc.wins[at(winner)];
       } else {
         ++local_wc.unfinished;
       }
-      local_won.push_back(winner == seat ? 1 : 0);
+      const bool won = (winner == seat);
+      local_won.push_back(won ? 1 : 0);
+      if (first_road >= 0 && first_road < cae::kEdgeCount) {
+        ++local_rpicks[at(first_road)];
+        if (won) ++local_rwins[at(first_road)];
+      }
     }
     conf_wc[at(job_id)] = local_wc;
     conf_won[at(job_id)] = std::move(local_won);
+    conf_road_picks[at(job_id)] = local_rpicks;
+    conf_road_wins[at(job_id)] = local_rwins;
   });
 
   std::vector<std::vector<std::uint8_t>> cand_confirm_won(candidates.size());
+  std::vector<int> cand_best_road(candidates.size(), -1);
   for (int k = 0; k < n_live; ++k) {
     const int cand_idx = live[at(k)];
     auto& cand = candidates[at(cand_idx)];
-    for (int c = 0; c < chunks; ++c) {
-      const int job_id = k * chunks + c;
+    std::array<int, cae::kEdgeCount> rpicks{};
+    std::array<int, cae::kEdgeCount> rwins{};
+    for (int c = 0; c < conf_chunks; ++c) {
+      const int job_id = k * conf_chunks + c;
       cand.confirm += conf_wc[at(job_id)];
       cand_confirm_won[at(cand_idx)].insert(cand_confirm_won[at(cand_idx)].end(), conf_won[at(job_id)].begin(),
                                             conf_won[at(job_id)].end());
+      for (int e = 0; e < cae::kEdgeCount; ++e) {
+        rpicks[at(e)] += conf_road_picks[at(job_id)][at(e)];
+        rwins[at(e)] += conf_road_wins[at(job_id)][at(e)];
+      }
     }
+    // Extract highest-win engine road edge directly from confirmation playouts
+    int best_e = -1;
+    int best_w = -1;
+    int best_p = -1;
+    for (int e = 0; e < cae::kEdgeCount; ++e) {
+      if (rpicks[at(e)] <= 0) continue;
+      if (rwins[at(e)] > best_w || (rwins[at(e)] == best_w && rpicks[at(e)] > best_p)) {
+        best_e = e;
+        best_w = rwins[at(e)];
+        best_p = rpicks[at(e)];
+      }
+    }
+    cand_best_road[at(cand_idx)] = best_e;
     total_playouts += confirm_playouts;
   }
   if (on_round_done) on_round_done();
@@ -476,7 +576,7 @@ json run_parallel_setup_pick(const cae::Game& before, int played_node, int playe
   const int best_idx = display_order.front();
 
   // Pure engine paired road-direction check on played_node using the exact same
-  // confirmation stream (only simulates the other 1-2 legal edges!).
+  // confirmation stream over `r_play` paired seeds (only simulates the other 1-2 legal edges!).
   RoadEvalResult played_road_eval;
   if (played_idx >= 0) {
     const int pnode = candidates[at(played_idx)].node;
@@ -493,19 +593,22 @@ json run_parallel_setup_pick(const cae::Game& before, int played_node, int playe
       played_road_eval.best_edge = played_edge;
       played_road_eval.best_counts = played_road_eval.played_counts;
       played_road_eval.best_win_prob = played_road_eval.played_win_prob;
+      played_road_eval.paired_loss = 0.0;
       played_road_eval.paired_err = 0.0;
 
       if (!other_edges.empty()) {
         const int n_other = static_cast<int>(other_edges.size());
-        const int r_jobs = n_other * chunks;
+        const int r_play = std::min(confirm_playouts, std::max(1, road_playouts));
+        const int r_chunks = calc_chunks(n_other, r_play, num_threads, 16);
+        const int r_jobs = n_other * r_chunks;
         std::vector<cae::WinCounts> r_wc(static_cast<std::size_t>(r_jobs));
         std::vector<std::vector<std::uint8_t>> r_won(static_cast<std::size_t>(r_jobs));
-        const int r_play = std::min(confirm_playouts, std::max(road_playouts, confirm_playouts));
+
         run_parallel_jobs(r_jobs, num_threads, nullptr, nullptr, nullptr, [&](int job_id) {
-          const int e_i = job_id / chunks;
-          const int c_i = job_id % chunks;
-          const int start_off = (r_play * c_i) / chunks;
-          const int end_off = (r_play * (c_i + 1)) / chunks;
+          const int e_i = job_id / r_chunks;
+          const int c_i = job_id % r_chunks;
+          const int start_off = (r_play * c_i) / r_chunks;
+          const int end_off = (r_play * (c_i + 1)) / r_chunks;
           cae::Game g = after_settle;
           (void)g.build_road(seat, other_edges[at(e_i)]);
           cae::WinCounts local_wc;
@@ -515,6 +618,7 @@ json run_parallel_setup_pick(const cae::Game& before, int played_node, int playe
             cae::Rng rng(mix64(seed, static_cast<std::uint64_t>(kConfirmFirst + i)));
             cae::ZooTable t;
             t.game = g;
+            shuffle_undrawn(t.game, rng);
             t.memory.sync(t.game);
             for (int s = 0; s < t.game.player_count; ++s) {
               t.bots[at(s)] = pool.empty() ? fallback : pool[at(rng.below(static_cast<int>(pool.size())))];
@@ -532,20 +636,32 @@ json run_parallel_setup_pick(const cae::Game& before, int played_node, int playe
           r_won[at(job_id)] = std::move(local_won);
         });
 
+        // Compute matched-seed baseline win rate on [0..r_play-1] for exact CRN pairing
+        const auto& played_won = cand_confirm_won[at(played_idx)];
+        const std::size_t n_match = std::min(static_cast<std::size_t>(r_play), played_won.size());
+        int played_sub_wins = 0;
+        for (std::size_t i = 0; i < n_match; ++i) played_sub_wins += played_won[i];
+        const double played_sub_wp = n_match > 0 ? static_cast<double>(played_sub_wins) / static_cast<double>(n_match)
+                                                 : played_road_eval.played_win_prob;
+
         for (int e_i = 0; e_i < n_other; ++e_i) {
           cae::WinCounts tot;
           std::vector<std::uint8_t> tot_won;
-          for (int c_i = 0; c_i < chunks; ++c_i) {
-            const int jid = e_i * chunks + c_i;
+          tot_won.reserve(static_cast<std::size_t>(r_play));
+          for (int c_i = 0; c_i < r_chunks; ++c_i) {
+            const int jid = e_i * r_chunks + c_i;
             tot += r_wc[at(jid)];
             tot_won.insert(tot_won.end(), r_won[at(jid)].begin(), r_won[at(jid)].end());
           }
           total_playouts += r_play;
-          if (tot.share(seat) > played_road_eval.best_win_prob) {
+          const double paired_delta = tot.share(seat) - played_sub_wp;
+          if (paired_delta > played_road_eval.paired_loss) {
             played_road_eval.best_edge = other_edges[at(e_i)];
             played_road_eval.best_counts = tot;
-            played_road_eval.best_win_prob = tot.share(seat);
-            played_road_eval.paired_err = paired_se(tot_won, cand_confirm_won[at(played_idx)]);
+            played_road_eval.paired_loss = paired_delta;
+            played_road_eval.best_win_prob =
+                std::clamp(played_road_eval.played_win_prob + paired_delta, 0.0, 1.0);
+            played_road_eval.paired_err = paired_se(tot_won, played_won);
           }
         }
       }
@@ -556,9 +672,8 @@ json run_parallel_setup_pick(const cae::Game& before, int played_node, int playe
     }
   }
 
-  // Compute pure-engine best road edge for every displayed alternative (up to 4)
+  // Assemble top displayed alternatives (up to 4) using the pure-engine road observed in confirmation
   json top_alts = json::array();
-  const int alt_road_playouts = std::max(100, road_playouts / 2);
   for (const int idx : display_order) {
     if (top_alts.size() >= 4) break;
     const auto& cand = candidates[at(idx)];
@@ -566,10 +681,15 @@ json run_parallel_setup_pick(const cae::Game& before, int played_node, int playe
     if (idx == played_idx) {
       rec_road = played_road_eval.played_edge >= 0 ? played_road_eval.played_edge : played_road_eval.best_edge;
     } else {
-      auto r_ev = eval_setup_roads_paired(before, seat, cand.node, -1, alt_road_playouts,
-                                          mix64(seed, static_cast<std::uint64_t>(cand.node + 1000)), pool, num_threads);
-      rec_road = r_ev.best_edge;
-      total_playouts += alt_road_playouts * 3;
+      rec_road = cand_best_road[at(idx)];
+      if (rec_road < 0) {
+        cae::Game tmp = before;
+        if (tmp.build_settlement(seat, cand.node) == cae::Error::kNone) {
+          cae::for_each_edge(tmp.legal_roads(seat), [&](int e) {
+            if (rec_road < 0) rec_road = e;
+          });
+        }
+      }
     }
     top_alts.push_back({
         {"node", cand.node},
@@ -614,11 +734,10 @@ json run_parallel_setup_pick(const cae::Game& before, int played_node, int playe
            {"best_edge", played_road_eval.best_edge},
            {"played_win_prob", played_road_eval.played_win_prob},
            {"best_win_prob", played_road_eval.best_win_prob},
-           {"loss", played_road_eval.best_win_prob - played_road_eval.played_win_prob},
+           {"loss", played_road_eval.paired_loss},
            {"error", played_road_eval.paired_err},
            {"within_noise", (played_road_eval.best_edge == played_road_eval.played_edge) ||
-                                ((played_road_eval.best_win_prob - played_road_eval.played_win_prob) <
-                                 1.96 * played_road_eval.paired_err)},
+                                (played_road_eval.paired_loss < 1.96 * played_road_eval.paired_err)},
        }},
       {"playouts", total_playouts},
   };
@@ -733,26 +852,44 @@ char* cae_eval_timeline(const char* req_json, ProgressCb cb, void* ctx) {
     const auto pool = get_elites_copy();
 
     const int n_points = static_cast<int>(points.size());
-    std::vector<json> results(static_cast<std::size_t>(n_points));
+    const int chunks = calc_chunks(n_points, playouts, num_threads, 32);
+    const int total_jobs = n_points * chunks;
 
-    run_parallel_jobs(n_points, num_threads, "timeline", cb, ctx, [&](int idx) {
-      const json& pt = points[at(idx)];
-      const cae::Game truth = cae::game_from_snapshot(board, pt.at("state"));
-      const int pov_seat = pt.value("pov_seat", 0);
-      const auto known = parse_known(pt.at("known"));
-      const std::uint64_t seed = mix64(base_seed, static_cast<std::uint64_t>(pt.value("turn", idx) + 1));
+    std::vector<cae::Game> games(static_cast<std::size_t>(n_points));
+    std::vector<int> pov_seats(static_cast<std::size_t>(n_points));
+    std::vector<int> turn_nums(static_cast<std::size_t>(n_points));
+    std::vector<std::array<cae::Cards, cae::kMaxPlayers>> knowns(static_cast<std::size_t>(n_points));
+    std::vector<std::uint64_t> seeds(static_cast<std::size_t>(n_points));
+    for (int i = 0; i < n_points; ++i) {
+      const json& pt = points[at(i)];
+      games[at(i)] = cae::game_from_snapshot(board, pt.at("state"));
+      pov_seats[at(i)] = pt.value("pov_seat", 0);
+      turn_nums[at(i)] = pt.value("turn", i);
+      knowns[at(i)] = parse_known(pt.at("known"));
+      seeds[at(i)] = mix64(base_seed, static_cast<std::uint64_t>(turn_nums[at(i)] + 1));
+    }
 
-      const cae::WinCounts wc = play_determinized_chances(truth, pov_seat, pov_seat, known, 0, playouts, seed, pool);
-      results[at(idx)] = {
-          {"turn", pt.value("turn", idx)},
-          {"win_probs", win_probs_json(wc, truth.player_count)},
-          {"playouts", wc.playouts},
-          {"unfinished", wc.unfinished},
-      };
+    std::vector<cae::WinCounts> chunk_wc(static_cast<std::size_t>(total_jobs));
+    run_parallel_jobs(total_jobs, num_threads, "timeline", cb, ctx, [&](int job_id) {
+      const int idx = job_id / chunks;
+      const int c = job_id % chunks;
+      const int start_i = (playouts * c) / chunks;
+      const int end_i = (playouts * (c + 1)) / chunks;
+      chunk_wc[at(job_id)] = play_determinized_chances(games[at(idx)], pov_seats[at(idx)], pov_seats[at(idx)],
+                                                       knowns[at(idx)], start_i, end_i - start_i, seeds[at(idx)], pool);
     });
 
     json arr = json::array();
-    for (auto& r : results) arr.push_back(std::move(r));
+    for (int i = 0; i < n_points; ++i) {
+      cae::WinCounts wc;
+      for (int c = 0; c < chunks; ++c) wc += chunk_wc[at(i * chunks + c)];
+      arr.push_back({
+          {"turn", turn_nums[at(i)]},
+          {"win_probs", win_probs_json(wc, games[at(i)].player_count)},
+          {"playouts", wc.playouts},
+          {"unfinished", wc.unfinished},
+      });
+    }
     return dup_cstr(json({{"results", std::move(arr)}}).dump());
   } catch (const std::exception& e) {
     return dup_cstr(json({{"error", e.what()}}).dump());
@@ -776,6 +913,7 @@ char* cae_review_decisions(const char* req_json, ProgressCb cb, void* ctx) {
     std::vector<cae::MoveReview> r_revs(static_cast<std::size_t>(n_decs));
     std::vector<json> alts_per_dec(static_cast<std::size_t>(n_decs));
     std::vector<int> turn_ids(static_cast<std::size_t>(n_decs));
+    std::vector<int> cand_counts(static_cast<std::size_t>(n_decs), 0);
     std::vector<bool> valid_dec(static_cast<std::size_t>(n_decs), false);
     const cae::ZooBot hard = cae::hard_bot();
 
@@ -810,14 +948,22 @@ char* cae_review_decisions(const char* req_json, ProgressCb cb, void* ctx) {
       if (distinct_count <= 1) continue;
 
       r_decs[at(i)] = std::move(d);
+      cand_counts[at(i)] = static_cast<int>(distinct_count);
       valid_dec[at(i)] = true;
     }
 
-    // Build compact work list of valid decisions so progress ticks cleanly across real work
+    // LPT scheduling: run heaviest multi-candidate / early-turn decisions first to prevent tail stragglers
     std::vector<int> valid_indices;
+    valid_indices.reserve(static_cast<std::size_t>(n_decs));
     for (int i = 0; i < n_decs; ++i) {
       if (valid_dec[at(i)]) valid_indices.push_back(i);
     }
+    std::sort(valid_indices.begin(), valid_indices.end(), [&](int a, int b) {
+      const int wa = cand_counts[at(a)] * std::max(20, 120 - turn_ids[at(a)]);
+      const int wb = cand_counts[at(b)] * std::max(20, 120 - turn_ids[at(b)]);
+      if (wa != wb) return wa > wb;
+      return a < b;
+    });
 
     run_parallel_jobs(static_cast<int>(valid_indices.size()), num_threads, "decisions", cb, ctx, [&](int work_i) {
       const int idx = valid_indices[at(work_i)];
@@ -946,47 +1092,147 @@ char* cae_eval_paired_states(const char* req_json, ProgressCb cb, void* ctx) {
     const auto pool = get_elites_copy();
 
     const int n_pairs = static_cast<int>(pairs.size());
-    std::vector<json> results(static_cast<std::size_t>(n_pairs));
 
-    run_parallel_jobs(n_pairs, num_threads, "social", cb, ctx, [&](int idx) {
+    struct StateSpec {
+      cae::Game game;
+      std::array<cae::Cards, cae::kMaxPlayers> known{};
+      std::optional<cae::Action> first_action;
+      int seat = 0;
+      int observer = 0;
+      int action_seat = -1;
+      int playouts = 0;
+      std::uint64_t seed = 0;
+    };
+
+    struct PairLayout {
+      std::string id;
+      int base_spec_idx = -1;
+      int alt_start = 0;
+      int alt_count = 0;
+      int player_count = 4;
+    };
+
+    std::vector<StateSpec> specs;
+    std::vector<PairLayout> layouts(static_cast<std::size_t>(n_pairs));
+    int max_state_playouts = 1;
+
+    for (int idx = 0; idx < n_pairs; ++idx) {
       const json& pr = pairs[at(idx)];
       const int seat = pr.value("seat", 0);
       const int observer = pr.value("observer_seat", seat);
       const int pair_playouts = std::max(1, pr.value("playouts", playouts));
+      max_state_playouts = std::max(max_state_playouts, pair_playouts);
       const auto base_known = parse_known(pr.at("known"));
       const std::uint64_t seed = mix64(base_seed, static_cast<std::uint64_t>(pr.value("seed_offset", idx) + 1));
+      const int action_seat = pr.value("action_seat", -1);
 
       std::optional<cae::Action> base_act = std::nullopt;
       if (pr.contains("base_action") && !pr.at("base_action").is_null()) {
         base_act = cae::action_from_json(pr.at("base_action"));
       }
-      const int action_seat = pr.value("action_seat", -1);
 
-      const cae::Game base_g = cae::game_from_snapshot(board, pr.at("base_state"));
-      std::vector<std::uint8_t> base_won;
-      const cae::WinCounts base_wc = play_determinized_chances(
-          base_g, observer, seat, base_known, 0, pair_playouts, seed, pool, &base_won, base_act, action_seat);
-      const json base_probs = win_probs_json(base_wc, base_g.player_count);
+      PairLayout lay;
+      lay.id = pr.value("id", std::to_string(idx));
+      lay.base_spec_idx = static_cast<int>(specs.size());
 
-      json alt_results = json::array();
+      StateSpec base_sp;
+      base_sp.game = cae::game_from_snapshot(board, pr.at("base_state"));
+      base_sp.known = base_known;
+      base_sp.first_action = base_act;
+      base_sp.seat = seat;
+      base_sp.observer = observer;
+      base_sp.action_seat = action_seat;
+      base_sp.playouts = pair_playouts;
+      base_sp.seed = seed;
+      lay.player_count = base_sp.game.player_count;
+      specs.push_back(std::move(base_sp));
+
+      lay.alt_start = static_cast<int>(specs.size());
       for (const json& alt_entry : pr.at("alt_states")) {
         const bool wrapped = alt_entry.is_object() && alt_entry.contains("state");
         const json& alt_st = wrapped ? alt_entry.at("state") : alt_entry;
-        const auto alt_known =
-            (wrapped && alt_entry.contains("known")) ? parse_known(alt_entry.at("known")) : base_known;
-        std::optional<cae::Action> alt_act = std::nullopt;
+        StateSpec alt_sp;
+        alt_sp.game = cae::game_from_snapshot(board, alt_st);
+        alt_sp.known = (wrapped && alt_entry.contains("known")) ? parse_known(alt_entry.at("known")) : base_known;
         if (wrapped && alt_entry.contains("action") && !alt_entry.at("action").is_null()) {
-          alt_act = cae::action_from_json(alt_entry.at("action"));
+          alt_sp.first_action = cae::action_from_json(alt_entry.at("action"));
         }
+        alt_sp.seat = seat;
+        alt_sp.observer = observer;
+        alt_sp.action_seat = action_seat;
+        alt_sp.playouts = pair_playouts;
+        alt_sp.seed = seed;
+        specs.push_back(std::move(alt_sp));
+        ++lay.alt_count;
+      }
+      layouts[at(idx)] = std::move(lay);
+    }
 
-        const cae::Game alt_g = cae::game_from_snapshot(board, alt_st);
-        std::vector<std::uint8_t> alt_won;
-        const cae::WinCounts alt_wc = play_determinized_chances(
-            alt_g, observer, seat, alt_known, 0, pair_playouts, seed, pool, &alt_won, alt_act, action_seat);
-        const json alt_probs = win_probs_json(alt_wc, alt_g.player_count);
+    const int n_specs = static_cast<int>(specs.size());
+    const int chunks = calc_chunks(n_specs, max_state_playouts, num_threads, 32);
+
+    // Flatten every (spec, chunk) into one parallel work queue sorted by descending playout cost
+    struct ChunkJob {
+      int spec_idx;
+      int chunk_idx;
+    };
+    std::vector<ChunkJob> jobs;
+    jobs.reserve(static_cast<std::size_t>(n_specs * chunks));
+    for (int s = 0; s < n_specs; ++s) {
+      for (int c = 0; c < chunks; ++c) jobs.push_back({s, c});
+    }
+    std::sort(jobs.begin(), jobs.end(), [&](const ChunkJob& a, const ChunkJob& b) {
+      const int pa = specs[at(a.spec_idx)].playouts;
+      const int pb = specs[at(b.spec_idx)].playouts;
+      if (pa != pb) return pa > pb;
+      if (a.spec_idx != b.spec_idx) return a.spec_idx < b.spec_idx;
+      return a.chunk_idx < b.chunk_idx;
+    });
+
+    const int total_jobs = static_cast<int>(jobs.size());
+    std::vector<cae::WinCounts> job_wc(static_cast<std::size_t>(n_specs * chunks));
+    std::vector<std::vector<std::uint8_t>> job_won(static_cast<std::size_t>(n_specs * chunks));
+
+    run_parallel_jobs(total_jobs, num_threads, "social", cb, ctx, [&](int work_i) {
+      const auto& jb = jobs[at(work_i)];
+      const auto& sp = specs[at(jb.spec_idx)];
+      const int start_i = (sp.playouts * jb.chunk_idx) / chunks;
+      const int end_i = (sp.playouts * (jb.chunk_idx + 1)) / chunks;
+      const int slot = jb.spec_idx * chunks + jb.chunk_idx;
+      std::vector<std::uint8_t> won_out;
+      job_wc[at(slot)] = play_determinized_chances(sp.game, sp.observer, sp.seat, sp.known, start_i, end_i - start_i,
+                                                   sp.seed, pool, &won_out, sp.first_action, sp.action_seat);
+      job_won[at(slot)] = std::move(won_out);
+    });
+
+    // Reduce chunks per spec and compute exact paired deltas + SEs
+    std::vector<cae::WinCounts> spec_wc(static_cast<std::size_t>(n_specs));
+    std::vector<std::vector<std::uint8_t>> spec_won(static_cast<std::size_t>(n_specs));
+    for (int s = 0; s < n_specs; ++s) {
+      spec_won[at(s)].reserve(static_cast<std::size_t>(specs[at(s)].playouts));
+      for (int c = 0; c < chunks; ++c) {
+        const int slot = s * chunks + c;
+        spec_wc[at(s)] += job_wc[at(slot)];
+        spec_won[at(s)].insert(spec_won[at(s)].end(), job_won[at(slot)].begin(), job_won[at(slot)].end());
+      }
+    }
+
+    json arr = json::array();
+    for (int idx = 0; idx < n_pairs; ++idx) {
+      const auto& lay = layouts[at(idx)];
+      const auto& base_wc = spec_wc[at(lay.base_spec_idx)];
+      const auto& base_won = spec_won[at(lay.base_spec_idx)];
+      const json base_probs = win_probs_json(base_wc, lay.player_count);
+
+      json alt_results = json::array();
+      for (int a = 0; a < lay.alt_count; ++a) {
+        const int s_idx = lay.alt_start + a;
+        const auto& alt_wc = spec_wc[at(s_idx)];
+        const auto& alt_won = spec_won[at(s_idx)];
+        const json alt_probs = win_probs_json(alt_wc, lay.player_count);
         json deltas = json::array();
-        for (int s = 0; s < alt_g.player_count; ++s) {
-          deltas.push_back(alt_probs[at(s)].get<double>() - base_probs[at(s)].get<double>());
+        for (int p = 0; p < lay.player_count; ++p) {
+          deltas.push_back(alt_probs[at(p)].get<double>() - base_probs[at(p)].get<double>());
         }
         const double se = paired_se(alt_won, base_won);
         alt_results.push_back({
@@ -996,16 +1242,13 @@ char* cae_eval_paired_states(const char* req_json, ProgressCb cb, void* ctx) {
             {"playouts", alt_wc.playouts},
         });
       }
-      results[at(idx)] = {
-          {"id", pr.value("id", std::to_string(idx))},
+      arr.push_back({
+          {"id", lay.id},
           {"base_win_probs", base_probs},
           {"base_playouts", base_wc.playouts},
           {"alternatives", std::move(alt_results)},
-      };
-    });
-
-    json arr = json::array();
-    for (auto& r : results) arr.push_back(std::move(r));
+      });
+    }
     return dup_cstr(json({{"results", std::move(arr)}}).dump());
   } catch (const std::exception& e) {
     return dup_cstr(json({{"error", e.what()}}).dump());

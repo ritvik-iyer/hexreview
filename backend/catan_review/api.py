@@ -106,7 +106,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="HexReview API",
-    version="0.4.0",
+    version="0.4.1",
     description="Unofficial local-first post-game match review API for 4-player hex strategy games on Colonist.io",
     lifespan=lifespan,
 )
@@ -215,7 +215,8 @@ def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "storage": "sqlite",
-        "engine_version": "2.0-cae" if cae is not None else "2.0-py",
+        "engine_version": "2.0-cae",
+        "engine_available": cae is not None,
         "engine_elites": cae.elites_count if cae is not None else 0,
         "coach_mode": coach_service.mode,
         "llm_provider": coach_service.active_provider,

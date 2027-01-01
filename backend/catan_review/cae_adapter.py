@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ctypes
 import json
-import os
 import platform
 import threading
 from dataclasses import dataclass
@@ -690,10 +689,8 @@ _ENGINE_CHECKED = False
 
 
 def get_cae_engine() -> Optional[CAEEngine]:
-    """Return the loaded native C++20 engine, or None when disabled or unavailable."""
+    """Return the loaded native C++20 engine, or None when the compiled library is missing."""
     global _ENGINE_INSTANCE, _ENGINE_CHECKED
-    if os.environ.get("HEXREVIEW_ENGINE", "").strip().lower() == "python":
-        return None
     with _ENGINE_LOCK:
         if _ENGINE_CHECKED:
             return _ENGINE_INSTANCE
@@ -707,3 +704,15 @@ def get_cae_engine() -> Optional[CAEEngine]:
         except Exception:
             _ENGINE_INSTANCE = None
         return _ENGINE_INSTANCE
+
+
+def require_cae_engine() -> CAEEngine:
+    """Return the loaded native C++20 engine, raising an actionable error if not compiled."""
+    cae = get_cae_engine()
+    if cae is None:
+        lib_path = _default_lib_path()
+        raise RuntimeError(
+            f"Native C++20 engine ({lib_path.name}) is not built or failed to load. "
+            "Run 'make build-engine' (or 'make install') to compile it."
+        )
+    return cae

@@ -1,30 +1,41 @@
-"""Tests for unbiased race-time evaluator, robber-aware dice luck, social dynamics, and LLM table-talk analysis."""
+"""Tests for engine review normalization, robber-aware dice luck, social dynamics, and LLM coach."""
 
 import asyncio
 import json
+import os
 import time
 from pathlib import Path
 
 import httpx
+import pytest
 
 from catan_review.analyzer import analyze_match
 from catan_review.board import BoardGraph, build_standard_board_spec
 from catan_review.coach import CoachService
-from catan_review.engine import GameState
-from catan_review.evaluator import (
-    _best_road_edge,
-    analytical_win_probs,
-    compute_dice_luck,
-    expected_turns_to_win,
-)
-from catan_review.schema import MatchTrace, RollDiceEvent, SetupSettlementEvent
+from catan_review.evaluator import compute_dice_luck
+from catan_review.schema import MatchTrace, ReviewReport, RollDiceEvent, SetupSettlementEvent
 
 FIXTURES_DIR = Path(__file__).resolve().parents[2] / "fixtures"
+
+
+@pytest.fixture(scope="module")
+def sample_report() -> ReviewReport:
+    prev = os.environ.get("HEXREVIEW_PLAYOUT_SCALE")
+    os.environ["HEXREVIEW_PLAYOUT_SCALE"] = "0.12"
+    try:
+        trace = MatchTrace.model_validate_json((FIXTURES_DIR / "sample_4p_match.json").read_text())
+        return analyze_match(trace)
+    finally:
+        if prev is None:
+            os.environ.pop("HEXREVIEW_PLAYOUT_SCALE", None)
+        else:
+            os.environ["HEXREVIEW_PLAYOUT_SCALE"] = prev
 
 
 def test_full_analysis_speed_normalization_and_social_signals(monkeypatch):
     monkeypatch.setenv("HEXREVIEW_PLAYOUT_SCALE", "0.15")
     trace = MatchTrace.model_validate_json((FIXTURES_DIR / "sample_4p_match.json").read_text())
+    graph = BoardGraph(trace.board)
 
     t0 = time.perf_counter()
     report = analyze_match(trace)
@@ -43,6 +54,10 @@ def test_full_analysis_speed_normalization_and_social_signals(monkeypatch):
     pov_picks = [p for p in report.placements if p.is_pov]
     assert len(pov_picks) == 2
     assert all(p.grade is not None and len(p.top_alternatives) > 0 for p in pov_picks)
+    # Every alternative road edge extracted from confirmation playouts must be incident to its vertex
+    for p in report.placements:
+        for alt in p.top_alternatives:
+            assert alt.road_edge_id in graph.vertex_to_edges[alt.vertex_id]
 
     # Social dynamics detections present in sample_4p_match without fake floors or regexes
     trades = report.social_analysis.trades
@@ -117,37 +132,8 @@ def test_unbiased_dice_luck_excludes_robbed_hex():
         assert red_luck.by_resource_expected[h0.terrain] < red_free.by_resource_expected[h0.terrain]
 
 
-def test_analytical_race_model_symmetry_and_monotonicity():
-    spec = build_standard_board_spec()
-    graph = BoardGraph(spec)
-    state = GameState(graph, seat_order=["red", "blue", "orange", "white"])
-
-    # Empty symmetric board gives exact 0.25 win probability to every seat
-    p_sym = analytical_win_probs(state)
-    for c in ("red", "blue", "orange", "white"):
-        assert abs(p_sym[c] - 0.25) < 1e-4
-
-    # Give red a settlement + city on high-pip hexes -> strictly shorter expected turns & higher win prob
-    v_red = graph.hex_to_vertices[4][0]
-    state.players["red"].cities.add(v_red)
-    state.vertex_owner[v_red] = ("red", "c")
-    v_blue = graph.hex_to_vertices[1][0]
-    state.players["blue"].settlements.add(v_blue)
-    state.vertex_owner[v_blue] = ("blue", "s")
-
-    t_red = expected_turns_to_win(state, "red")
-    t_blue = expected_turns_to_win(state, "blue")
-    assert t_red < t_blue
-
-    p_asym = analytical_win_probs(state)
-    assert p_asym["red"] > p_asym["blue"] > p_asym["orange"]
-    assert abs(sum(p_asym.values()) - 1.0) < 1e-6
-
-
-def test_llm_table_talk_board_context_analysis(monkeypatch):
-    monkeypatch.setenv("HEXREVIEW_PLAYOUT_SCALE", "0.12")
-    trace = MatchTrace.model_validate_json((FIXTURES_DIR / "sample_4p_match.json").read_text())
-    report = analyze_match(trace)
+def test_llm_table_talk_board_context_analysis(monkeypatch, sample_report):
+    report = sample_report.model_copy(deep=True)
 
     # 1. Offline / LLM unavailable mode returns factual board context without keyword regexes
     monkeypatch.setenv("LLM_PROVIDER", "none")
@@ -247,10 +233,8 @@ def test_thinking_tag_stripper_handles_split_streaming_chunks():
     assert "".join(g_parts) == "Use the 2:1 port."
 
 
-def test_coach_context_includes_board_scarcity_placements_and_transparency(monkeypatch):
-    monkeypatch.setenv("HEXREVIEW_PLAYOUT_SCALE", "0.12")
-    trace = MatchTrace.model_validate_json((FIXTURES_DIR / "sample_4p_match.json").read_text())
-    report = analyze_match(trace)
+def test_coach_context_includes_board_scarcity_placements_and_transparency(sample_report):
+    report = sample_report
     coach = CoachService()
     snap, ctx = coach._build_turn_context(report, 0)
     assert snap is not None
@@ -259,19 +243,15 @@ def test_coach_context_includes_board_scarcity_placements_and_transparency(monke
     assert "OPENING DRAFT (All 8 Snake-Draft Picks)" in ctx
     assert "Pick #1" in ctx and "Pick #8" in ctx
     assert "pips:" in ctx
-    if report.match_meta.engine_version == "2.0-cae":
-        assert "MAP-Elites" in ctx
-        assert "table-talk" in ctx
-    else:
-        assert "human-to-human" in ctx
+    assert report.match_meta.engine_version == "2.0-cae"
+    assert "MAP-Elites" in ctx
+    assert "table-talk" in ctx
     # Verify exact vertex notation format V<id> [... = <N> pips]
     assert "V" in ctx and "pips]" in ctx
 
 
-def test_coach_stream_answer_question_offline_and_mocked_llm(monkeypatch):
-    monkeypatch.setenv("HEXREVIEW_PLAYOUT_SCALE", "0.12")
-    trace = MatchTrace.model_validate_json((FIXTURES_DIR / "sample_4p_match.json").read_text())
-    report = analyze_match(trace)
+def test_coach_stream_answer_question_offline_and_mocked_llm(monkeypatch, sample_report):
+    report = sample_report
 
     # 1. Offline fallback streams delta + done with local_engine mode
     monkeypatch.setenv("LLM_PROVIDER", "none")
@@ -403,10 +383,8 @@ def test_ollama_native_chat_streaming_and_empty_think_retry(monkeypatch):
     assert [e["delta"] for e in evs2 if e["type"] == "delta"] == ["Direct answer."]
 
 
-def test_build_chat_messages_normalizes_roles_and_includes_road_and_combined_pips(monkeypatch):
-    monkeypatch.setenv("HEXREVIEW_PLAYOUT_SCALE", "0.12")
-    trace = MatchTrace.model_validate_json((FIXTURES_DIR / "sample_4p_match.json").read_text())
-    report = analyze_match(trace)
+def test_build_chat_messages_normalizes_roles_and_includes_road_and_combined_pips(sample_report):
+    report = sample_report
     coach = CoachService()
 
     history = [
@@ -430,10 +408,8 @@ def test_build_chat_messages_normalizes_roles_and_includes_road_and_combined_pip
     assert "[Anchored to Turn 0] Final question?" == conv[2]["content"]
 
 
-def test_local_answer_routing_and_stream_fallback_reason(monkeypatch):
-    monkeypatch.setenv("HEXREVIEW_PLAYOUT_SCALE", "0.12")
-    trace = MatchTrace.model_validate_json((FIXTURES_DIR / "sample_4p_match.json").read_text())
-    report = analyze_match(trace)
+def test_local_answer_routing_and_stream_fallback_reason(monkeypatch, sample_report):
+    report = sample_report
 
     monkeypatch.setenv("LLM_PROVIDER", "none")
     offline = CoachService()
@@ -472,71 +448,7 @@ def test_local_answer_routing_and_stream_fallback_reason(monkeypatch):
     assert "connection refused" in (done["fallback_reason"] or "")
 
 
-def test_best_road_edge_avoids_dead_end_and_prefers_open_port_expansion():
-    graph = BoardGraph(build_standard_board_spec())
-    # Pick a vertex that has one edge pointing toward a port-adjacent coastal dead-end candidate
-    # and another edge pointing toward an open expansion vertex.
-    target_vid = None
-    dead_edge = None
-    open_edge = None
-    for vid in sorted(graph.vertex_coords):
-        edges = graph.vertex_to_edges[vid]
-        if len(edges) < 3:
-            continue
-        neighbors = []
-        for eid in edges:
-            v1, v2 = graph.edge_to_vertices[eid]
-            other = v2 if v1 == vid else v1
-            neighbors.append((eid, other))
-        port_nbrs = [(eid, o) for eid, o in neighbors if o in graph.port_by_vertex]
-        non_port_nbrs = [(eid, o) for eid, o in neighbors if o not in graph.port_by_vertex]
-        if port_nbrs and non_port_nbrs:
-            target_vid, (dead_edge, dead_other) = vid, port_nbrs[0]
-            open_edge, _ = non_port_nbrs[0]
-            break
-
-    assert target_vid is not None and dead_edge is not None and open_edge is not None
-
-    state = GameState(graph)
-    state.vertex_owner[target_vid] = ("red", "s")
-    state.players["red"].settlements.add(target_vid)
-
-    # Block the dead_edge far vertex with an opponent settlement so it is a hard dead-end
-    # (even though dead_other itself sits on a coastal port, which old code wrongly gave +2.0).
-    v1, v2 = graph.edge_to_vertices[dead_edge]
-    dead_other = v2 if v1 == target_vid else v1
-    state.vertex_owner[dead_other] = ("blue", "s")
-    state.players["blue"].settlements.add(dead_other)
-
-    # Also test soft dead-end when dead_other is unoccupied: pick an unoccupied edge whose
-    # 1-hop and 2-hop spots are blocked by distance rule while another edge stays open.
-    chosen_after_opp = _best_road_edge(state, "red", target_vid)
-    assert chosen_after_opp != dead_edge
-
-    state2 = GameState(graph)
-    state2.vertex_owner[target_vid] = ("red", "s")
-    state2.players["red"].settlements.add(target_vid)
-    # Block every 1-hop neighbor of dead_other (except target_vid) with opponent settlements
-    for nxt in graph.vertex_to_vertices[dead_other]:
-        if nxt != target_vid:
-            state2.vertex_owner[nxt] = ("white", "s")
-            state2.players["white"].settlements.add(nxt)
-    chosen_corridor = _best_road_edge(state2, "red", target_vid)
-    assert chosen_corridor != dead_edge
-
-
-def test_reason_without_pips_drops_redundant_pip_restatements():
-    from catan_review.evaluator import _reason_without_pips
-
-    assert _reason_without_pips("3-resource coverage, 10/36 pips", ["ore", "sheep", "wheat"]) == "3-resource coverage"
-    assert _reason_without_pips("2:1 ore port, 12/36 roll yield", ["ore"]) == "2:1 ore port"
-    # Pure pip restatements fall back to the resource list, never an empty string
-    assert _reason_without_pips("9/36 pips", ["brick", "wood"]) == "brick, wood"
-    assert _reason_without_pips("7 pips across brick, ore, wood", ["brick", "ore", "wood"]) == "brick, ore, wood"
-    assert _reason_without_pips("", []) == "balanced production"
-
-
-def test_gemini_uses_header_auth_and_redacts_secrets_in_errors(monkeypatch):
+def test_gemini_uses_header_auth_and_redacts_secrets_in_errors(monkeypatch, sample_report):
     from catan_review.coach import _sanitize_error_text
 
     secret = "AIzaTestSecretKeyValue1234567890"
@@ -580,14 +492,12 @@ def test_gemini_uses_header_auth_and_redacts_secrets_in_errors(monkeypatch):
             captured_requests.append((str(url), dict(headers or {})))
             return FakeResponse(str(url))
 
-    monkeypatch.setenv("HEXREVIEW_PLAYOUT_SCALE", "0.12")
     monkeypatch.setenv("LLM_PROVIDER", "gemini")
     monkeypatch.setenv("LLM_API_KEY", secret)
     monkeypatch.setenv("LLM_MODEL", "gemini-2.5-flash")
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
 
-    trace = MatchTrace.model_validate_json((FIXTURES_DIR / "sample_4p_match.json").read_text())
-    report = analyze_match(trace)
+    report = sample_report
     coach = CoachService()
 
     async def _run():

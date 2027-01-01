@@ -1,23 +1,21 @@
-"""Engine v2 quality, regression, noise-gating, fallback, and streaming-progress tests."""
+"""Engine v2 quality, regression, noise-gating, fail-fast, and streaming-progress tests."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from catan_review import api as api_module
+from catan_review import cae_adapter
 from catan_review.analyzer import analyze_match
 from catan_review.board import BoardGraph, build_standard_board_spec
-from catan_review.cae_adapter import board_to_cae_json, build_topology_map, get_cae_engine
+from catan_review.cae_adapter import board_to_cae_json, build_topology_map, get_cae_engine, require_cae_engine
 from catan_review.coach import CoachService
 from catan_review.engine import GameState
-from catan_review.evaluator import (
-    evaluate_win_probs,
-    expected_turns_to_win,
-    grade_from_delta,
-)
+from catan_review.evaluator import grade_from_delta
 from catan_review.schema import (
     BoardSpec,
     HexSpec,
@@ -305,53 +303,11 @@ def test_noise_gating_and_grade_from_delta():
     assert grade_from_delta(-0.085, se=0.015, within_noise=False) in ("C", "D")
 
 
-def test_python_fallback_fixes_setup_spike_and_lr_printer(monkeypatch):
-    """Ensure the Python fallback (HEXREVIEW_ENGINE=python) also has no 99% setup spike or infinite LR bug."""
-    monkeypatch.setenv("HEXREVIEW_ENGINE", "python")
-    assert get_cae_engine() is None
-
-    board = _build_screenshot_board()
-    graph = BoardGraph(board)
-    state = GameState(graph, seat_order=["red", "blue", "orange", "white"])
-
-    # Place Pick #1 only (still in setup phase!)
-    v17 = 17
-    e17 = graph.vertex_to_edges[v17][0]
-    state.apply_event(SetupSettlementEvent(seq=0, turn=0, actor="red", vertex_id=v17, round_num=1), strict=False)
-    state.apply_event(SetupRoadEvent(seq=1, turn=0, actor="red", edge_id=e17, round_num=1), strict=False)
-
-    probs = evaluate_win_probs(state, rollouts=0, seed=42)
-    assert abs(sum(probs.values()) - 1.0) < 1e-4
-    for c, p in probs.items():
-        assert 0.10 <= p <= 0.50, f"Fallback setup win prob spiked for {c}: {p}"
-
-    # Verify LR one-time bonus does NOT act as infinite VP printer:
-    # A player with only wood+brick (0 wheat/ore) at 4 roads must NOT have faster T_win than a player with strong OWS+cities
-    st_lr = GameState(graph, seat_order=["red", "blue", "orange", "white"])
-    st_lr.phase = "main"
-    # Red: pure wood/brick road spot with 3 roads already
-    v_wb = next(
-        v for v in graph.vertex_to_hexes
-        if {graph.hex_by_id[h].terrain for h in graph.vertex_to_hexes[v]} <= {"wood", "brick"}
-        and len(graph.vertex_to_hexes[v]) == 3
-    )
-    st_lr.players["red"].settlements.add(v_wb)
-    st_lr.vertex_owner[v_wb] = ("red", "s")
-    st_lr.players["red"].longest_road_len = 4
-    st_lr.players["red"].roads = set(list(range(4)))
-
-    # Blue: strong OWS city + settlement (3 VP)
-    v_ows = next(
-        v for v in graph.vertex_to_hexes
-        if {"ore", "wheat", "sheep"}.issubset({graph.hex_by_id[h].terrain for h in graph.vertex_to_hexes[v]})
-    )
-    st_lr.players["blue"].cities.add(v_ows)
-    st_lr.vertex_owner[v_ows] = ("blue", "c")
-    v_extra = next(v for v in range(54) if st_lr.is_vertex_open_for_settlement(v))
-    st_lr.players["blue"].settlements.add(v_extra)
-    st_lr.vertex_owner[v_extra] = ("blue", "s")
-
-    assert expected_turns_to_win(st_lr, "blue") < expected_turns_to_win(st_lr, "red")
+def test_require_cae_engine_fails_fast_when_library_missing(monkeypatch):
+    """Ensure HexReview fails fast with build instructions when _cae_engine is unavailable."""
+    monkeypatch.setattr(cae_adapter, "get_cae_engine", lambda: None)
+    with pytest.raises(RuntimeError, match="make build-engine"):
+        require_cae_engine()
 
 
 def test_api_streaming_progress_and_health_engine_v2(tmp_path: Path, monkeypatch):
@@ -365,6 +321,7 @@ def test_api_streaming_progress_and_health_engine_v2(tmp_path: Path, monkeypatch
     with TestClient(api_module.app) as client:
         health = client.get("/api/health").json()
         assert health["engine_version"] == "2.0-cae"
+        assert health["engine_available"] is True
         assert health["engine_elites"] == 79
 
         idle_prog = client.get("/api/analysis/progress").json()

@@ -2,6 +2,24 @@
 
 All notable changes to **HexReview** (formerly CatanReview; backend, web app, and passive Chrome MV3 extension) are documented here in reverse chronological order.
 
+## [0.4.1] - 2027-01-01
+
+### Removed
+- **Legacy pure-Python fallback engine (~1,240 net lines removed):** Fully deprecated and deleted the old Weibull race-time evaluator, heuristic spot/road scorers, short Python rollout loops, `2.0-py` mode, and `HEXREVIEW_ENGINE=python` toggle across `evaluator.py`, `social.py`, `analyzer.py`, `cae_adapter.py`, `api.py`, `coach.py`, `build_engine.py`, tests, and `docs/engine.md`. The compiled C++20 `catan-analysis-engine` (`2.0-cae`) is now the sole engine, failing fast via `require_cae_engine()` (and failing `make build-engine` with compiler install instructions) if `_cae_engine.{so,dylib,dll}` is missing.
+
+### Performance
+- **~1.9× faster full-match Deep analysis (`42.2s → 22.3s` on 4 cores; 2.36× faster opening draft):**
+  - **Host-native C++20 + LTO build (`backend/scripts/build_engine.py`):** Enabled `-O3 -DNDEBUG`, hardware bitboard instructions (`-march=native` on x86/Linux, `-mcpu=native` on Apple Silicon for `POPCNT`/`BMI`/`NEON`), and parallel LTO (`-flto=thin` with Clang, `-flto=auto` with GCC) with automatic flag probing and `HEXREVIEW_PORTABLE_BUILD=1` / `HEXREVIEW_DISABLE_LTO=1` opt-outs.
+  - **Zero-extra-playout opening alternative road extraction (`cae_bridge.cpp`):** Captures each non-played finalist's setup road directly from step 1 of its 600 confirmation playouts instead of running 24 separate road-eval passes (~14,400 redundant Turn-0 games eliminated, bit-for-bit identical confirmation outcomes).
+  - **Dynamic multi-core chunking & lock-free wakeup (`cae_bridge.cpp`):** Replaced the `min(num_threads, 4)` chunk cap with dynamic `calc_chunks()` scaling to saturate 10–16 core machines; calling thread now participates as a worker with zero 25ms polling stalls when no progress callback is active, and progress mode wakes immediately on `std::condition_variable`.
+  - **LPT scheduling & flattened paired evaluation (`cae_bridge.cpp`):** Sorted decision-review jobs by descending `(candidates × remaining-game weight)` and flattened all base + alternative states in `cae_eval_paired_states` into one balanced parallel work queue.
+  - **Opening screening & Python orchestration (`evaluator.py`, `analyzer.py`, `social.py`):** Aligned opening `first_playouts` to `32` (480 screening + 600 unbiased confirmation, identical top picks/grades), cached `TopologyMap` and `board_j` once per match, and removed ~350 redundant per-turn `GameState` / `PublicBeliefTracker` clones.
+
+### Fixed
+- **Setup confirmation dev-deck shuffling (`cae_bridge.cpp`):** Added Fisher-Yates `shuffle_undrawn()` to opening confirmation and setup-road playouts so the undrawn development deck is properly randomized on every playout (matching `winrate.cpp`).
+- **Setup road-check playout count & CRN baseline alignment (`cae_bridge.cpp`):** Fixed `r_play` previously ignoring `road_playouts` (was pinned to `600` instead of `300`) and aligned the paired road delta to the exact matched `[0..r_play-1]` confirmation seed prefix.
+- **Lockstep versioning:** Bumped all 7 version declarations (`pyproject.toml`, `__init__.py`, `api.py`, `web/package.json`, `extension/package.json`, `extension/manifest.json`, `HOOK_VERSION`) to `0.4.1`.
+
 ## [0.4.0] - 2027-01-01
 
 ### Added

@@ -698,19 +698,13 @@ class CoachService:
         # 5. Simulator Model Transparency Note
         lines.append("")
         lines.append("=== SIMULATOR MODEL NOTE ===")
-        if report.match_meta.engine_version == "2.0-cae":
-            lines.append(
-                f"Win probabilities, opening picks, road checks, and turn alternatives were computed by HexReview Engine v2 "
-                f"({report.match_meta.playouts_total:,} full-game playouts with 79 MAP-Elites 4-player trading bots, "
-                f"public-info determinization, Successive Halving confirmation, and paired standard errors). "
-                f"Moves marked [WITHIN NOISE] are statistically tied with the top move (loss < 1.96 × paired SE). "
-                f"Free-form human table-talk, non-block promises, and player psychology remain outside playout models."
-            )
-        else:
-            lines.append(
-                "Win probabilities and alternatives were computed by the Python fallback evaluator "
-                "(deterministic builds and maritime/port trades without human-to-human trading)."
-            )
+        lines.append(
+            f"Win probabilities, opening picks, road checks, and turn alternatives were computed by HexReview Engine v2 "
+            f"({report.match_meta.playouts_total:,} full-game playouts with 79 MAP-Elites 4-player trading bots, "
+            f"public-info determinization, Successive Halving confirmation, and paired standard errors). "
+            f"Moves marked [WITHIN NOISE] are statistically tied with the top move (loss < 1.96 × paired SE). "
+            f"Free-form human table-talk, non-block promises, and player psychology remain outside playout models."
+        )
 
         return snap, "\n".join(lines)
 

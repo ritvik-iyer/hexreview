@@ -3,19 +3,13 @@
 from __future__ import annotations
 
 import math
-import random
 import zlib
 from typing import Any, Callable, Optional
 
 from .beliefs import PublicBeliefTracker
-from .board import hex_pips
+from .board import BoardGraph
 from .engine import BUILD_COSTS, GameState
-from .evaluator import (
-    _rollout_turn,
-    _scaled_playouts,
-    analytical_win_probs,
-    evaluate_win_probs,
-)
+from .evaluator import _scaled_playouts
 from .schema import (
     ChatEntry,
     Color,
@@ -119,58 +113,6 @@ def _raw_chat_context(all_chat: list[ChatEntry], turn: int, window: int = 1) -> 
         return None
     msg = nearby[-1]
     return f'Turn {msg.turn} — {msg.actor_name}: "{msg.text}"'
-
-
-def _finish_current_main_phase_fallback(sim: GameState, actor: Color, rng: random.Random) -> None:
-    """Finish the already-rolled main phase without rolling a second time (Python fallback)."""
-    if sim.phase == "game_over":
-        return
-    sim.active_player = actor
-    _rollout_turn(sim, rng, skip_roll=True)
-
-
-def _evaluate_robber_target_crn(
-    state: GameState,
-    beliefs: PublicBeliefTracker,
-    actor: Color,
-    hid: int,
-    vic: Optional[Color],
-    active_player: Color,
-    already_rolled: bool = True,
-    rollouts: int = 8,
-    horizon_turns: int = 24,
-    seed: int = 0,
-) -> float:
-    """Fallback evaluator for a robber placement averaging victim steal over Bayesian hands."""
-    if state.winner is not None:
-        return 1.0 if state.winner == actor else 0.0
-    total_p = 0.0
-    for i in range(rollouts):
-        rng = random.Random(seed * 1009 + i * 37)
-        sim = state.clone()
-        sampled = beliefs.sample_hands(rng)
-        for c, h in sampled.items():
-            if c != beliefs.pov_color:
-                sim.players[c].hand = h
-        sim.robber_hex = hid
-        if vic is not None:
-            vh = sim.players[vic].hand
-            pool = [r for r in RESOURCES for _ in range(vh[r])]
-            if pool:
-                stolen = rng.choice(pool)
-                vh[stolen] -= 1
-                sim.players[actor].hand[stolen] += 1
-        if already_rolled:
-            _finish_current_main_phase_fallback(sim, active_player, rng)
-        for _ in range(horizon_turns):
-            if sim.phase == "game_over":
-                break
-            _rollout_turn(sim, rng)
-        if sim.winner is not None:
-            total_p += 1.0 if sim.winner == actor else 0.0
-        else:
-            total_p += analytical_win_probs(sim)[actor]
-    return total_p / float(max(1, rollouts))
 
 
 def _adjust_known_for_trade(
@@ -287,10 +229,7 @@ def _build_revenge_check(
     targets: list[tuple[int, Optional[Color]]],
     rob_history_before: list[tuple[int, Color, Color]],
     turn_win_probs: dict[int, dict[Color, float]],
-    state: GameState,
-    beliefs: PublicBeliefTracker,
     name_map: dict[Color, str],
-    eval_seed: int,
 ) -> tuple[bool, Optional[str]]:
     if chosen_victim is None:
         return False, None
@@ -300,9 +239,7 @@ def _build_revenge_check(
     )
     if not recent_hit:
         return False, None
-    t_probs = turn_win_probs.get(ev_turn) or evaluate_win_probs(
-        state, beliefs=beliefs, rollouts=4, horizon_turns=20, seed=eval_seed
-    )
+    t_probs = turn_win_probs.get(ev_turn) or {}
     vic_prob = t_probs.get(chosen_victim, 0.25)
     legal_victims = {v for _, v in targets if v is not None and v != chosen_victim}
     bigger_threats = [
@@ -324,23 +261,30 @@ def _build_revenge_check(
 
 def analyze_social_dynamics(
     trace: MatchTrace,
-    state_by_turn_start: dict[int, GameState],
-    beliefs_by_turn_start: dict[int, PublicBeliefTracker],
+    graph: BoardGraph,
     all_chat: list[ChatEntry],
     turn_win_probs: dict[int, dict[Color, float]],
+    *,
+    topo: Optional[Any] = None,
+    board_j: Optional[dict[str, Any]] = None,
     progress_cb: Optional[ProgressCb] = None,
     playouts_out: Optional[list[int]] = None,
 ) -> SocialAnalysis:
     """Analyze every trade lifecycle, missed mutually-beneficial deals, robber politics, and table dynamics."""
-    from .cae_adapter import board_to_cae_json, build_cae_state_and_known, get_cae_engine
+    from .cae_adapter import board_to_cae_json, build_cae_state_and_known, require_cae_engine
+
+    cae = require_cae_engine()
+    if topo is None:
+        topo = cae.topology_map(graph)
+    if board_j is None:
+        board_j = board_to_cae_json(graph, topo)
 
     seat_order = [p.color for p in sorted(trace.players, key=lambda x: x.seat_index)]
     seat_idx = {c: i for i, c in enumerate(seat_order)}
     name_map = {p.color: p.name for p in trace.players}
     pov = trace.pov_color
 
-    first_state = state_by_turn_start[0].clone()
-    state = first_state.clone()
+    state = GameState(graph, seat_order=seat_order)
     beliefs = PublicBeliefTracker(seat_order, pov)
 
     trade_threads: dict[str, dict] = {}
@@ -531,170 +475,179 @@ def analyze_social_dynamics(
         info = state.apply_event(ev, strict=False)
         beliefs.observe(ev, info, state)
 
-    cae = get_cae_engine()
     total_social_playouts = 0
+    pairs_req: list[dict[str, Any]] = []
+    pair_meta: dict[str, dict[str, Any]] = {}
 
-    if cae is not None:
-        topo = cae.topology_map(first_state.graph)
-        board_j = board_to_cae_json(first_state.graph, topo)
-        pairs_req: list[dict[str, Any]] = []
-        pair_meta: dict[str, dict[str, Any]] = {}
+    trade_playouts = _scaled_playouts(400, minimum=60)
+    robber_playouts = _scaled_playouts(250, minimum=50)
+    missed_playouts = _scaled_playouts(400, minimum=60)
 
-        trade_playouts = _scaled_playouts(400, minimum=60)
-        robber_playouts = _scaled_playouts(250, minimum=50)
-        missed_playouts = _scaled_playouts(400, minimum=60)
+    # 1. Queue all executed trades
+    for tid in trade_order:
+        th = trade_threads[tid]
+        partner: Optional[Color] = th["partner"]
+        if th["status"] != "executed" or partner is None or tid not in pre_trade_snapshots:
+            continue
+        snap, pre_beliefs, active_p, played_devs = pre_trade_snapshots[tid]
+        proposer: Color = th["proposer"]
+        give: dict[Resource, int] = th["give"]
+        receive: dict[Resource, int] = th["receive"]
+        involves_pov = proposer == pov or partner == pov or any(
+            r.actor == pov for r in th["responses"]
+        )
+        focus_actor = pov if involves_pov else proposer
 
-        # 1. Queue all executed trades
-        for tid in trade_order:
-            th = trade_threads[tid]
-            partner: Optional[Color] = th["partner"]
-            if th["status"] != "executed" or partner is None or tid not in pre_trade_snapshots:
-                continue
-            snap, pre_beliefs, active_p, played_devs = pre_trade_snapshots[tid]
-            proposer: Color = th["proposer"]
-            give: dict[Resource, int] = th["give"]
-            receive: dict[Resource, int] = th["receive"]
-            involves_pov = proposer == pov or partner == pov or any(
-                r.actor == pov for r in th["responses"]
-            )
-            focus_actor = pov if involves_pov else proposer
+        base_snap, base_known = build_cae_state_and_known(
+            snap,
+            pre_beliefs,
+            pov,
+            topo,
+            played_devs,
+            phase="main_phase",
+            active_seat_override=seat_idx[active_p],
+        )
+        after_state = snap.clone()
+        after_state.execute_domestic_trade(proposer, partner, give, receive, strict=False)
+        alt_snap, _ = build_cae_state_and_known(
+            after_state,
+            pre_beliefs,
+            pov,
+            topo,
+            played_devs,
+            phase="main_phase",
+            active_seat_override=seat_idx[active_p],
+        )
+        alt_known = _adjust_known_for_trade(
+            base_known, seat_idx, pov, proposer, partner, give, receive, alt_snap["players"]
+        )
 
-            base_snap, base_known = build_cae_state_and_known(
-                snap,
-                pre_beliefs,
+        pid = f"trade:{tid}"
+        pairs_req.append(
+            {
+                "id": pid,
+                "seat": seat_idx[focus_actor],
+                "observer_seat": seat_idx[pov],
+                "playouts": trade_playouts,
+                "seed_offset": 9000 + int(th["turn"]) * 29 + (zlib.crc32(tid.encode("utf-8")) % 97),
+                "base_state": base_snap,
+                "known": base_known,
+                "alt_states": [{"state": alt_snap, "known": alt_known}],
+            }
+        )
+        pair_meta[pid] = {"kind": "trade", "tid": tid}
+
+    # 2. Queue all robber moves (pure engine across all non-redundant legal targets)
+    for r_idx, rjob in enumerate(pending_robbers):
+        actor = rjob["actor"]
+        chosen_pair = (rjob["chosen_hex"], rjob["chosen_victim"])
+        deduped = _dedup_robber_targets(rjob["targets"], chosen_pair)
+        other_targets = [t for t in deduped if t != chosen_pair]
+        ret_phase = "main_phase" if rjob["already_rolled"] else "roll_dice"
+        r_state: GameState = rjob["state"]
+        r_beliefs: PublicBeliefTracker = rjob["beliefs"]
+        r_played_devs: dict[str, int] = rjob["played_devs"]
+
+        def _rob_snapshot_and_action(
+            hid: int, vic: Optional[Color]
+        ) -> tuple[dict[str, Any], list[list[int]], Optional[dict[str, Any]]]:
+            sim = r_state.clone()
+            sim.robber_hex = hid
+            can_steal = vic is not None and sim.players[vic].total_cards > 0
+            ph = "steal" if can_steal else ret_phase
+            s_json, s_known = build_cae_state_and_known(
+                sim,
+                r_beliefs,
                 pov,
                 topo,
-                played_devs,
-                phase="main_phase",
-                active_seat_override=seat_idx[active_p],
+                r_played_devs,
+                phase=ph,
+                return_phase=ret_phase,
+                active_seat_override=seat_idx[actor],
             )
-            after_state = snap.clone()
-            after_state.execute_domestic_trade(proposer, partner, give, receive, strict=False)
-            alt_snap, _ = build_cae_state_and_known(
-                after_state,
-                pre_beliefs,
-                pov,
-                topo,
-                played_devs,
-                phase="main_phase",
-                active_seat_override=seat_idx[active_p],
-            )
-            alt_known = _adjust_known_for_trade(
-                base_known, seat_idx, pov, proposer, partner, give, receive, alt_snap["players"]
-            )
+            act_j = {"kind": "steal", "target": seat_idx[vic]} if can_steal and vic is not None else None
+            return s_json, s_known, act_j
 
-            pid = f"trade:{tid}"
-            pairs_req.append(
+        base_snap, base_known, base_act = _rob_snapshot_and_action(chosen_pair[0], chosen_pair[1])
+        alt_entries: list[dict[str, Any]] = []
+        for hid, vic in other_targets:
+            a_snap, a_known, a_act = _rob_snapshot_and_action(hid, vic)
+            entry: dict[str, Any] = {"state": a_snap, "known": a_known}
+            if a_act is not None:
+                entry["action"] = a_act
+            alt_entries.append(entry)
+
+        pid = f"rob:{r_idx}"
+        pairs_req.append(
+            {
+                "id": pid,
+                "seat": seat_idx[actor],
+                "observer_seat": seat_idx[pov],
+                "action_seat": seat_idx[actor],
+                "playouts": robber_playouts,
+                "seed_offset": 4000 + int(rjob["turn"]) * 17 + r_idx,
+                "base_state": base_snap,
+                "base_action": base_act,
+                "known": base_known,
+                "alt_states": alt_entries,
+            }
+        )
+        pair_meta[pid] = {"kind": "robber", "r_idx": r_idx, "other_targets": other_targets}
+
+    # 3. Queue all missed-trade candidates
+    for m_idx, mjob in enumerate(pending_missed):
+        m_state: GameState = mjob["state"]
+        m_beliefs: PublicBeliefTracker = mjob["beliefs"]
+        m_played_devs: dict[str, int] = mjob["played_devs"]
+        trigger = mjob["trigger"]
+
+        sim_base = m_state.clone()
+        if trigger == "bank_4_to_1" and mjob["bank_give"] and mjob["bank_receive"]:
+            sim_base.apply_action_dict(
+                pov,
                 {
-                    "id": pid,
-                    "seat": seat_idx[focus_actor],
-                    "observer_seat": seat_idx[pov],
-                    "playouts": trade_playouts,
-                    "seed_offset": 9000 + int(th["turn"]) * 29 + (zlib.crc32(tid.encode("utf-8")) % 97),
-                    "base_state": base_snap,
-                    "known": base_known,
-                    "alt_states": [{"state": alt_snap, "known": alt_known}],
-                }
+                    "kind": "maritime_trade",
+                    "give_resource": mjob["bank_give"],
+                    "give_count": 4,
+                    "receive_resource": mjob["bank_receive"],
+                    "receive_count": 1,
+                },
+                strict=False,
             )
-            pair_meta[pid] = {"kind": "trade", "tid": tid}
+            base_phase = "main_phase"
+            base_seat_override = seat_idx[pov]
+        else:
+            # Factually POV ended their turn without building -> next player rolls dice
+            sim_base.apply_action_dict(pov, {"kind": "end_turn"}, strict=False)
+            base_phase = "roll_dice"
+            base_seat_override = seat_idx[sim_base.active_player]
 
-        # 2. Queue all robber moves (pure engine across all non-redundant legal targets)
-        for r_idx, rjob in enumerate(pending_robbers):
-            actor = rjob["actor"]
-            chosen_pair = (rjob["chosen_hex"], rjob["chosen_victim"])
-            deduped = _dedup_robber_targets(rjob["targets"], chosen_pair)
-            other_targets = [t for t in deduped if t != chosen_pair]
-            ret_phase = "main_phase" if rjob["already_rolled"] else "roll_dice"
-            r_state: GameState = rjob["state"]
-            r_beliefs: PublicBeliefTracker = rjob["beliefs"]
-            r_played_devs: dict[str, int] = rjob["played_devs"]
+        base_snap, base_known = build_cae_state_and_known(
+            sim_base,
+            m_beliefs,
+            pov,
+            topo,
+            m_played_devs,
+            phase=base_phase,
+            active_seat_override=base_seat_override,
+        )
+        # Also get pre-trade known from un-mutated m_state for trade adjustment
+        _, pre_known = build_cae_state_and_known(
+            m_state,
+            m_beliefs,
+            pov,
+            topo,
+            m_played_devs,
+            phase="main_phase",
+            active_seat_override=seat_idx[pov],
+        )
 
-            def _rob_snapshot_and_action(
-                hid: int, vic: Optional[Color]
-            ) -> tuple[dict[str, Any], list[list[int]], Optional[dict[str, Any]]]:
-                sim = r_state.clone()
-                sim.robber_hex = hid
-                can_steal = vic is not None and sim.players[vic].total_cards > 0
-                ph = "steal" if can_steal else ret_phase
-                s_json, s_known = build_cae_state_and_known(
-                    sim,
-                    r_beliefs,
-                    pov,
-                    topo,
-                    r_played_devs,
-                    phase=ph,
-                    return_phase=ret_phase,
-                    active_seat_override=seat_idx[actor],
-                )
-                act_j = {"kind": "steal", "target": seat_idx[vic]} if can_steal and vic is not None else None
-                return s_json, s_known, act_j
-
-            base_snap, base_known, base_act = _rob_snapshot_and_action(chosen_pair[0], chosen_pair[1])
-            alt_entries: list[dict[str, Any]] = []
-            for hid, vic in other_targets:
-                a_snap, a_known, a_act = _rob_snapshot_and_action(hid, vic)
-                entry: dict[str, Any] = {"state": a_snap, "known": a_known}
-                if a_act is not None:
-                    entry["action"] = a_act
-                alt_entries.append(entry)
-
-            pid = f"rob:{r_idx}"
-            pairs_req.append(
-                {
-                    "id": pid,
-                    "seat": seat_idx[actor],
-                    "observer_seat": seat_idx[pov],
-                    "action_seat": seat_idx[actor],
-                    "playouts": robber_playouts,
-                    "seed_offset": 4000 + int(rjob["turn"]) * 17 + r_idx,
-                    "base_state": base_snap,
-                    "base_action": base_act,
-                    "known": base_known,
-                    "alt_states": alt_entries,
-                }
-            )
-            pair_meta[pid] = {"kind": "robber", "r_idx": r_idx, "other_targets": other_targets}
-
-        # 3. Queue all missed-trade candidates
-        for m_idx, mjob in enumerate(pending_missed):
-            m_state: GameState = mjob["state"]
-            m_beliefs: PublicBeliefTracker = mjob["beliefs"]
-            m_played_devs: dict[str, int] = mjob["played_devs"]
-            trigger = mjob["trigger"]
-
-            sim_base = m_state.clone()
-            if trigger == "bank_4_to_1" and mjob["bank_give"] and mjob["bank_receive"]:
-                sim_base.apply_action_dict(
-                    pov,
-                    {
-                        "kind": "maritime_trade",
-                        "give_resource": mjob["bank_give"],
-                        "give_count": 4,
-                        "receive_resource": mjob["bank_receive"],
-                        "receive_count": 1,
-                    },
-                    strict=False,
-                )
-                base_phase = "main_phase"
-                base_seat_override = seat_idx[pov]
-            else:
-                # Factually POV ended their turn without building -> next player rolls dice
-                sim_base.apply_action_dict(pov, {"kind": "end_turn"}, strict=False)
-                base_phase = "roll_dice"
-                base_seat_override = seat_idx[sim_base.active_player]
-
-            base_snap, base_known = build_cae_state_and_known(
-                sim_base,
-                m_beliefs,
-                pov,
-                topo,
-                m_played_devs,
-                phase=base_phase,
-                active_seat_override=base_seat_override,
-            )
-            # Also get pre-trade known from un-mutated m_state for trade adjustment
-            _, pre_known = build_cae_state_and_known(
-                m_state,
+        alt_entries = []
+        for partner, give_r, recv_r, _, _ in mjob["candidates"]:
+            sim_alt = m_state.clone()
+            sim_alt.execute_domestic_trade(pov, partner, {give_r: 1}, {recv_r: 1}, strict=False)
+            a_snap, _ = build_cae_state_and_known(
+                sim_alt,
                 m_beliefs,
                 pov,
                 topo,
@@ -702,484 +655,253 @@ def analyze_social_dynamics(
                 phase="main_phase",
                 active_seat_override=seat_idx[pov],
             )
-
-            alt_entries = []
-            for partner, give_r, recv_r, _, _ in mjob["candidates"]:
-                sim_alt = m_state.clone()
-                sim_alt.execute_domestic_trade(pov, partner, {give_r: 1}, {recv_r: 1}, strict=False)
-                a_snap, _ = build_cae_state_and_known(
-                    sim_alt,
-                    m_beliefs,
-                    pov,
-                    topo,
-                    m_played_devs,
-                    phase="main_phase",
-                    active_seat_override=seat_idx[pov],
-                )
-                a_known = _adjust_known_for_trade(
-                    pre_known, seat_idx, pov, pov, partner, {give_r: 1}, {recv_r: 1}, a_snap["players"]
-                )
-                alt_entries.append({"state": a_snap, "known": a_known})
-
-            pid = f"missed:{m_idx}"
-            pairs_req.append(
-                {
-                    "id": pid,
-                    "seat": seat_idx[pov],
-                    "observer_seat": seat_idx[pov],
-                    "playouts": missed_playouts,
-                    "seed_offset": 7700 + int(mjob["turn"]) * 13 + m_idx,
-                    "base_state": base_snap,
-                    "known": base_known,
-                    "alt_states": alt_entries,
-                }
+            a_known = _adjust_known_for_trade(
+                pre_known, seat_idx, pov, pov, partner, {give_r: 1}, {recv_r: 1}, a_snap["players"]
             )
-            pair_meta[pid] = {"kind": "missed", "m_idx": m_idx}
+            alt_entries.append({"state": a_snap, "known": a_known})
 
-        # Execute all social pairs in one parallel native batch
-        paired_by_id: dict[str, dict[str, Any]] = {}
-        if pairs_req:
-            raw_res = cae.eval_paired_states(
-                {
-                    "board": board_j,
-                    "pairs": pairs_req,
-                    "playouts": trade_playouts,
-                    "seed": 404,
-                },
-                progress_cb=progress_cb,
+        pid = f"missed:{m_idx}"
+        pairs_req.append(
+            {
+                "id": pid,
+                "seat": seat_idx[pov],
+                "observer_seat": seat_idx[pov],
+                "playouts": missed_playouts,
+                "seed_offset": 7700 + int(mjob["turn"]) * 13 + m_idx,
+                "base_state": base_snap,
+                "known": base_known,
+                "alt_states": alt_entries,
+            }
+        )
+        pair_meta[pid] = {"kind": "missed", "m_idx": m_idx}
+
+    # Execute all social pairs in one parallel native batch
+    paired_by_id: dict[str, dict[str, Any]] = {}
+    if pairs_req:
+        raw_res = cae.eval_paired_states(
+            {
+                "board": board_j,
+                "pairs": pairs_req,
+                "playouts": trade_playouts,
+                "seed": 404,
+            },
+            progress_cb=progress_cb,
+        )
+        for item in raw_res:
+            paired_by_id[str(item["id"])] = item
+            total_social_playouts += int(item.get("base_playouts", 0))
+            for alt in item.get("alternatives", []):
+                total_social_playouts += int(alt.get("playouts", 0))
+    elif progress_cb is not None:
+        progress_cb("social", 1, 1)
+
+    # Unpack robber results
+    for r_idx, rjob in enumerate(pending_robbers):
+        res = paired_by_id.get(f"rob:{r_idx}")
+        if res is None:
+            continue
+        actor = rjob["actor"]
+        a_i = seat_idx[actor]
+        chosen_hex = rjob["chosen_hex"]
+        chosen_victim = rjob["chosen_victim"]
+        chosen_p = float(res["base_win_probs"][a_i])
+
+        best_p = chosen_p
+        opt_hex = chosen_hex
+        opt_vic = chosen_victim
+        best_se = 0.0
+        other_targets: list[tuple[int, Optional[Color]]] = pair_meta[f"rob:{r_idx}"]["other_targets"]
+        for (hid, vic), alt in zip(other_targets, res.get("alternatives", [])):
+            wp = float(alt["win_probs"][a_i])
+            if wp > best_p:
+                best_p = wp
+                opt_hex = hid
+                opt_vic = vic
+                best_se = float(alt.get("paired_se", 0.0))
+
+        delta = round(chosen_p - best_p, 4)
+        se_rounded = round(best_se, 4)
+        is_revenge, revenge_ctx = _build_revenge_check(
+            rjob["turn"],
+            actor,
+            chosen_victim,
+            rjob["targets"],
+            rjob["rob_history_before"],
+            turn_win_probs,
+            name_map,
+        )
+        chat_ctx = _raw_chat_context(all_chat, rjob["turn"], window=1)
+        significant_loss = delta <= -0.025 and (se_rounded <= 0.0 or abs(delta) >= 1.5 * se_rounded)
+        if is_revenge:
+            expl = (
+                f"Revenge rob alert: blocking {name_map[chosen_victim]} on hex {chosen_hex} "
+                f"cost {abs(delta)*100:.1f}% win probability vs blocking "
+                f"{name_map[opt_vic] if opt_vic else 'hex ' + str(opt_hex)} "
+                f"on hex {opt_hex}. {revenge_ctx}"
             )
-            for item in raw_res:
-                paired_by_id[str(item["id"])] = item
-                total_social_playouts += int(item.get("base_playouts", 0))
-                for alt in item.get("alternatives", []):
-                    total_social_playouts += int(alt.get("playouts", 0))
-        elif progress_cb is not None:
-            progress_cb("social", 1, 1)
-
-        # Unpack robber results
-        for r_idx, rjob in enumerate(pending_robbers):
-            res = paired_by_id.get(f"rob:{r_idx}")
-            if res is None:
-                continue
-            actor = rjob["actor"]
-            a_i = seat_idx[actor]
-            chosen_hex = rjob["chosen_hex"]
-            chosen_victim = rjob["chosen_victim"]
-            chosen_p = float(res["base_win_probs"][a_i])
-
-            best_p = chosen_p
-            opt_hex = chosen_hex
-            opt_vic = chosen_victim
-            best_se = 0.0
-            other_targets: list[tuple[int, Optional[Color]]] = pair_meta[f"rob:{r_idx}"]["other_targets"]
-            for (hid, vic), alt in zip(other_targets, res.get("alternatives", [])):
-                wp = float(alt["win_probs"][a_i])
-                if wp > best_p:
-                    best_p = wp
-                    opt_hex = hid
-                    opt_vic = vic
-                    best_se = float(alt.get("paired_se", 0.0))
-
-            delta = round(chosen_p - best_p, 4)
-            se_rounded = round(best_se, 4)
-            is_revenge, revenge_ctx = _build_revenge_check(
-                rjob["turn"],
-                actor,
-                chosen_victim,
-                rjob["targets"],
-                rjob["rob_history_before"],
-                turn_win_probs,
-                rjob["state"],
-                rjob["beliefs"],
-                name_map,
-                4000 + int(rjob["turn"]) * 17,
+        elif significant_loss and opt_vic:
+            expl = (
+                f"Suboptimal block ({delta*100:.1f}% ± {se_rounded*100:.1f}% SE): hitting "
+                f"{name_map[opt_vic]} on hex {opt_hex} yielded higher equity."
             )
-            chat_ctx = _raw_chat_context(all_chat, rjob["turn"], window=1)
-            significant_loss = delta <= -0.025 and (se_rounded <= 0.0 or abs(delta) >= 1.5 * se_rounded)
-            if is_revenge:
+        elif chosen_victim:
+            expl = f"Solid robber target against {name_map[chosen_victim]} on hex {chosen_hex} (near-optimal)."
+        else:
+            expl = f"Blocked hex {chosen_hex} without stealing a card."
+
+        robber_events.append(
+            RobberAnalysis(
+                turn=rjob["turn"],
+                actor=actor,
+                involves_pov=(actor == pov or chosen_victim == pov),
+                chosen_hex=chosen_hex,
+                chosen_victim=chosen_victim,
+                optimal_hex=opt_hex,
+                optimal_victim=opt_vic,
+                win_prob_delta=delta,
+                win_prob_se=se_rounded if se_rounded > 0 else None,
+                is_revenge_rob=is_revenge,
+                revenge_context=revenge_ctx,
+                linked_chat_deal=chat_ctx,
+                explanation=expl,
+            )
+        )
+
+    # Unpack missed-trade results
+    for m_idx, mjob in enumerate(pending_missed):
+        res = paired_by_id.get(f"missed:{m_idx}")
+        if res is None:
+            continue
+        pov_i = seat_idx[pov]
+        best_alert: Optional[MissedTradeAlert] = None
+        m_state = mjob["state"]
+        pov_cards = m_state.players[pov].total_cards
+        trigger = mjob["trigger"]
+        for (partner, give_r, recv_r, prob_has, exp_cnt), alt in zip(
+            mjob["candidates"], res.get("alternatives", [])
+        ):
+            p_i = seat_idx[partner]
+            dp_pov = round(float(alt["deltas"][pov_i]), 4)
+            dp_part = round(float(alt["deltas"][p_i]), 4)
+            se = float(alt.get("paired_se", 0.0))
+            if dp_pov >= 0.015 and dp_part >= 0.005 and (se <= 0.0 or dp_pov >= 1.5 * se):
                 expl = (
-                    f"Revenge rob alert: blocking {name_map[chosen_victim]} on hex {chosen_hex} "
-                    f"cost {abs(delta)*100:.1f}% win probability vs blocking "
-                    f"{name_map[opt_vic] if opt_vic else 'hex ' + str(opt_hex)} "
-                    f"on hex {opt_hex}. {revenge_ctx}"
+                    f"{name_map[partner]} (non-leader, {m_state.public_vp(partner)} public VP) "
+                    f"had {prob_has*100:.0f}% posterior odds of holding {recv_r} (~{exp_cnt:.1f} expected). "
+                    f"Offering 1 {give_r} → 1 {recv_r} instead of "
+                    f"{'banking 4:1' if trigger == 'bank_4_to_1' else 'ending turn on ' + str(pov_cards) + ' cards'} "
+                    f"was mutually positive ({dp_pov*100:+.1f}% ± {se*100:.1f}% SE for you, "
+                    f"{dp_part*100:+.1f}% for {name_map[partner]})."
                 )
-            elif significant_loss and opt_vic:
-                expl = (
-                    f"Suboptimal block ({delta*100:.1f}% ± {se_rounded*100:.1f}% SE): hitting "
-                    f"{name_map[opt_vic]} on hex {opt_hex} yielded higher equity."
-                )
-            elif chosen_victim:
-                expl = f"Solid robber target against {name_map[chosen_victim]} on hex {chosen_hex} (near-optimal)."
-            else:
-                expl = f"Blocked hex {chosen_hex} without stealing a card."
-
-            robber_events.append(
-                RobberAnalysis(
-                    turn=rjob["turn"],
-                    actor=actor,
-                    involves_pov=(actor == pov or chosen_victim == pov),
-                    chosen_hex=chosen_hex,
-                    chosen_victim=chosen_victim,
-                    optimal_hex=opt_hex,
-                    optimal_victim=opt_vic,
-                    win_prob_delta=delta,
-                    win_prob_se=se_rounded if se_rounded > 0 else None,
-                    is_revenge_rob=is_revenge,
-                    revenge_context=revenge_ctx,
-                    linked_chat_deal=chat_ctx,
+                cand = MissedTradeAlert(
+                    turn=mjob["turn"],
+                    reason_trigger=trigger,  # type: ignore[arg-type]
+                    partner=partner,
+                    suggested_give=give_r,
+                    suggested_receive=recv_r,
+                    pov_delta=dp_pov,
+                    partner_delta=dp_part,
+                    partner_has_prob=prob_has,
                     explanation=expl,
                 )
+                if best_alert is None or cand.pov_delta > best_alert.pov_delta:
+                    best_alert = cand
+        if best_alert is not None:
+            missed_trades.append(best_alert)
+
+    # Unpack trade results
+    trade_analyses: list[TradeAnalysis] = []
+    for tid in trade_order:
+        th = trade_threads[tid]
+        proposer = th["proposer"]
+        partner = th["partner"]
+        status = th["status"]
+        give = th["give"]
+        receive = th["receive"]
+        turn = th["turn"]
+        active_p = th["active_player"]
+        is_on_pov_turn = active_p == pov
+        involves_pov = proposer == pov or partner == pov or any(
+            r.actor == pov for r in th["responses"]
+        )
+        deltas: dict[Color, float] = {c: 0.0 for c in seat_order}
+        trade_se: Optional[float] = None
+        classification: TradeClass = "declined_offer"
+        scarcity: Optional[str] = None
+        linked_chat = _chat_within_window(all_chat, turn, window=2)
+
+        res = paired_by_id.get(f"trade:{tid}")
+        if status == "executed" and partner is not None and tid in pre_trade_snapshots and res is not None:
+            snap = pre_trade_snapshots[tid][0]
+            alt = res["alternatives"][0]
+            raw_deltas = alt["deltas"]
+            deltas = {c: round(float(raw_deltas[seat_idx[c]]), 4) for c in seat_order}
+            drift = round(sum(deltas.values()), 4)
+            if drift != 0.0:
+                anchor = partner if abs(deltas[partner]) >= abs(deltas[proposer]) else proposer
+                deltas[anchor] = round(deltas[anchor] - drift, 4)
+            trade_se = round(float(alt.get("paired_se", 0.0)), 4)
+
+            focus_actor = pov if involves_pov else proposer
+            focus_partner = (partner if proposer == pov else proposer) if involves_pov else partner
+            f_give = give if focus_actor == proposer else receive
+            f_recv = receive if focus_actor == proposer else give
+
+            classification = _classify_trade(
+                focus_actor,
+                focus_partner,
+                f_give,
+                f_recv,
+                deltas,
+                snap,
+                is_on_actor_turn=(active_p == focus_actor),
+                status=status,
             )
-
-        # Unpack missed-trade results
-        for m_idx, mjob in enumerate(pending_missed):
-            res = paired_by_id.get(f"missed:{m_idx}")
-            if res is None:
-                continue
-            pov_i = seat_idx[pov]
-            best_alert: Optional[MissedTradeAlert] = None
-            m_state = mjob["state"]
-            pov_cards = m_state.players[pov].total_cards
-            trigger = mjob["trigger"]
-            for (partner, give_r, recv_r, prob_has, exp_cnt), alt in zip(
-                mjob["candidates"], res.get("alternatives", [])
-            ):
-                p_i = seat_idx[partner]
-                dp_pov = round(float(alt["deltas"][pov_i]), 4)
-                dp_part = round(float(alt["deltas"][p_i]), 4)
-                se = float(alt.get("paired_se", 0.0))
-                if dp_pov >= 0.015 and dp_part >= 0.005 and (se <= 0.0 or dp_pov >= 1.5 * se):
-                    expl = (
-                        f"{name_map[partner]} (non-leader, {m_state.public_vp(partner)} public VP) "
-                        f"had {prob_has*100:.0f}% posterior odds of holding {recv_r} (~{exp_cnt:.1f} expected). "
-                        f"Offering 1 {give_r} → 1 {recv_r} instead of "
-                        f"{'banking 4:1' if trigger == 'bank_4_to_1' else 'ending turn on ' + str(pov_cards) + ' cards'} "
-                        f"was mutually positive ({dp_pov*100:+.1f}% ± {se*100:.1f}% SE for you, "
-                        f"{dp_part*100:+.1f}% for {name_map[partner]})."
-                    )
-                    cand = MissedTradeAlert(
-                        turn=mjob["turn"],
-                        reason_trigger=trigger,  # type: ignore[arg-type]
-                        partner=partner,
-                        suggested_give=give_r,
-                        suggested_receive=recv_r,
-                        pov_delta=dp_pov,
-                        partner_delta=dp_part,
-                        partner_has_prob=prob_has,
-                        explanation=expl,
-                    )
-                    if best_alert is None or cand.pov_delta > best_alert.pov_delta:
-                        best_alert = cand
-            if best_alert is not None:
-                missed_trades.append(best_alert)
-
-        # Unpack trade results
-        trade_analyses: list[TradeAnalysis] = []
-        for tid in trade_order:
-            th = trade_threads[tid]
-            proposer = th["proposer"]
-            partner = th["partner"]
-            status = th["status"]
-            give = th["give"]
-            receive = th["receive"]
-            turn = th["turn"]
-            active_p = th["active_player"]
-            is_on_pov_turn = active_p == pov
-            involves_pov = proposer == pov or partner == pov or any(
-                r.actor == pov for r in th["responses"]
-            )
-            deltas: dict[Color, float] = {c: 0.0 for c in seat_order}
-            trade_se: Optional[float] = None
-            classification: TradeClass = "declined_offer"
-            scarcity: Optional[str] = None
-            linked_chat = _chat_within_window(all_chat, turn, window=2)
-
-            res = paired_by_id.get(f"trade:{tid}")
-            if status == "executed" and partner is not None and tid in pre_trade_snapshots and res is not None:
-                snap = pre_trade_snapshots[tid][0]
-                alt = res["alternatives"][0]
-                raw_deltas = alt["deltas"]
-                deltas = {c: round(float(raw_deltas[seat_idx[c]]), 4) for c in seat_order}
-                drift = round(sum(deltas.values()), 4)
-                if drift != 0.0:
-                    anchor = partner if abs(deltas[partner]) >= abs(deltas[proposer]) else proposer
-                    deltas[anchor] = round(deltas[anchor] - drift, 4)
-                trade_se = round(float(alt.get("paired_se", 0.0)), 4)
-
-                focus_actor = pov if involves_pov else proposer
-                focus_partner = (partner if proposer == pov else proposer) if involves_pov else partner
-                f_give = give if focus_actor == proposer else receive
-                f_recv = receive if focus_actor == proposer else give
-
-                classification = _classify_trade(
-                    focus_actor,
-                    focus_partner,
-                    f_give,
-                    f_recv,
-                    deltas,
-                    snap,
-                    is_on_actor_turn=(active_p == focus_actor),
-                    status=status,
-                )
-                scarcity = _scarcity_note(snap, f_give, f_recv)
-                explanation = _format_trade_explanation(
-                    classification,
-                    focus_actor,
-                    focus_partner,
-                    f_give,
-                    f_recv,
-                    deltas,
-                    snap,
-                    active_p,
-                    is_on_pov_turn,
-                    involves_pov,
-                    name_map,
-                )
-            else:
-                past_verb = {"accept": "accepted", "decline": "declined", "counter": "countered"}
-                resp_summary = ", ".join(
-                    f"{name_map[r.actor]} {past_verb.get(r.response, r.response)}" for r in th["responses"]
-                ) or "no takers"
-                explanation = (
-                    f"Offer ({_fmt_bundle(give)} for {_fmt_bundle(receive)}) by {name_map[proposer]} "
-                    f"was {status} ({resp_summary})."
-                )
-
-            trade_analyses.append(
-                TradeAnalysis(
-                    trade_id=tid,
-                    turn=turn,
-                    active_player=active_p,
-                    proposer=proposer,
-                    partner=partner,
-                    status=status,  # type: ignore[arg-type]
-                    give=give,
-                    receive=receive,
-                    responses=th["responses"],
-                    is_on_pov_turn=is_on_pov_turn,
-                    involves_pov=involves_pov,
-                    win_prob_delta=deltas,
-                    win_prob_se=trade_se,
-                    classification=classification,
-                    scarcity_note=scarcity,
-                    explanation=explanation,
-                    linked_chat=linked_chat,
-                )
-            )
-    else:
-        # --- Pure-Python fallback (only when native C++20 engine is unavailable or disabled) ---
-        for rjob in pending_robbers:
-            actor = rjob["actor"]
-            chosen_hex = rjob["chosen_hex"]
-            chosen_victim = rjob["chosen_victim"]
-            targets = rjob["targets"]
-            r_state = rjob["state"]
-            r_beliefs = rjob["beliefs"]
-            eval_seed = 4000 + int(rjob["turn"]) * 17
-
-            def quick_threat(t: tuple[int, Optional[Color]]) -> float:
-                hid, vic = t
-                if vic is None:
-                    return 0.0
-                h = r_state.graph.hex_by_id[hid]
-                pips = hex_pips(h.number)
-                vic_mult = 0.0
-                own_mult = 0.0
-                for vid in r_state.graph.hex_to_vertices[hid]:
-                    occ = r_state.vertex_owner.get(vid)
-                    if occ is None:
-                        continue
-                    m = 2.0 if occ[1] == "c" else 1.0
-                    if occ[0] == vic:
-                        vic_mult += m
-                    elif occ[0] == actor:
-                        own_mult += m
-                return _effective_vp(r_state, vic) * 2.5 + pips * vic_mult - pips * own_mult * 1.1
-
-            top_targets = sorted(targets, key=quick_threat, reverse=True)[:6]
-            chosen_pair = (chosen_hex, chosen_victim)
-            if chosen_pair not in top_targets:
-                top_targets.append(chosen_pair)
-
-            scores: list[tuple[float, int, Optional[Color]]] = []
-            for hid, vic in top_targets:
-                win_p = _evaluate_robber_target_crn(
-                    r_state,
-                    r_beliefs,
-                    actor,
-                    hid,
-                    vic,
-                    active_player=rjob["active_player"],
-                    already_rolled=rjob["already_rolled"],
-                    rollouts=8,
-                    horizon_turns=24,
-                    seed=eval_seed,
-                )
-                scores.append((win_p, hid, vic))
-
-            scores.sort(key=lambda x: x[0], reverse=True)
-            opt_p, opt_hex, opt_vic = scores[0]
-            chosen_p = next((s[0] for s in scores if s[1] == chosen_hex and s[2] == chosen_victim), opt_p)
-            delta = round(chosen_p - opt_p, 4)
-
-            is_revenge, revenge_ctx = _build_revenge_check(
-                rjob["turn"],
-                actor,
-                chosen_victim,
-                targets,
-                rjob["rob_history_before"],
-                turn_win_probs,
-                r_state,
-                r_beliefs,
-                name_map,
-                eval_seed,
-            )
-            chat_ctx = _raw_chat_context(all_chat, rjob["turn"], window=1)
-            if is_revenge:
-                expl = (
-                    f"Revenge rob alert: blocking {name_map[chosen_victim]} on hex {chosen_hex} "
-                    f"cost {abs(delta)*100:.1f}% win probability vs blocking "
-                    f"{name_map[opt_vic] if opt_vic else 'hex ' + str(opt_hex)} "
-                    f"on hex {opt_hex}. {revenge_ctx}"
-                )
-            elif delta <= -0.025 and opt_vic:
-                expl = (
-                    f"Suboptimal block ({delta*100:.1f}%): hitting {name_map[opt_vic]} on hex {opt_hex} "
-                    f"denied higher leader production."
-                )
-            elif chosen_victim:
-                expl = f"Solid robber target against {name_map[chosen_victim]} on hex {chosen_hex} (near-optimal)."
-            else:
-                expl = f"Blocked hex {chosen_hex} without stealing a card."
-
-            robber_events.append(
-                RobberAnalysis(
-                    turn=rjob["turn"],
-                    actor=actor,
-                    involves_pov=(actor == pov or chosen_victim == pov),
-                    chosen_hex=chosen_hex,
-                    chosen_victim=chosen_victim,
-                    optimal_hex=opt_hex,
-                    optimal_victim=opt_vic,
-                    win_prob_delta=delta,
-                    is_revenge_rob=is_revenge,
-                    revenge_context=revenge_ctx,
-                    linked_chat_deal=chat_ctx,
-                    explanation=expl,
-                )
-            )
-
-        for mjob in pending_missed:
-            alert = _scan_missed_trade(
-                mjob["state"],
-                mjob["beliefs"],
-                pov,
-                mjob["turn"],
-                mjob["trigger"],
-                mjob["bank_give"],
-                mjob["bank_receive"],
+            scarcity = _scarcity_note(snap, f_give, f_recv)
+            explanation = _format_trade_explanation(
+                classification,
+                focus_actor,
+                focus_partner,
+                f_give,
+                f_recv,
+                deltas,
+                snap,
+                active_p,
+                is_on_pov_turn,
+                involves_pov,
                 name_map,
             )
-            if alert is not None:
-                missed_trades.append(alert)
-
-        trade_analyses = []
-        for tid in trade_order:
-            th = trade_threads[tid]
-            proposer = th["proposer"]
-            partner = th["partner"]
-            status = th["status"]
-            give = th["give"]
-            receive = th["receive"]
-            turn = th["turn"]
-            active_p = th["active_player"]
-            is_on_pov_turn = active_p == pov
-            involves_pov = proposer == pov or partner == pov or any(
-                r.actor == pov for r in th["responses"]
+        else:
+            past_verb = {"accept": "accepted", "decline": "declined", "counter": "countered"}
+            resp_summary = ", ".join(
+                f"{name_map[r.actor]} {past_verb.get(r.response, r.response)}" for r in th["responses"]
+            ) or "no takers"
+            explanation = (
+                f"Offer ({_fmt_bundle(give)} for {_fmt_bundle(receive)}) by {name_map[proposer]} "
+                f"was {status} ({resp_summary})."
             )
-            deltas = {c: 0.0 for c in seat_order}
-            classification = "declined_offer"
-            scarcity = None
-            linked_chat = _chat_within_window(all_chat, turn, window=2)
 
-            if status == "executed" and partner is not None and tid in pre_trade_snapshots:
-                snap, pre_beliefs, trade_active, _ = pre_trade_snapshots[tid]
-                eval_seed = 9000 + turn * 29 + (zlib.crc32(tid.encode("utf-8")) % 97)
-                p_without = _evaluate_trade_state_crn(
-                    snap, pre_beliefs, proposer, partner, None, None,
-                    active_player=trade_active, rollouts=16, horizon_turns=28, seed=eval_seed
-                )
-                p_with = _evaluate_trade_state_crn(
-                    snap, pre_beliefs, proposer, partner, give, receive,
-                    active_player=trade_active, rollouts=16, horizon_turns=28, seed=eval_seed
-                )
-                deltas = {c: round(p_with[c] - p_without[c], 4) for c in seat_order}
-                drift = round(sum(deltas.values()), 4)
-                if drift != 0.0:
-                    anchor = partner if abs(deltas[partner]) >= abs(deltas[proposer]) else proposer
-                    deltas[anchor] = round(deltas[anchor] - drift, 4)
-
-                focus_actor = pov if involves_pov else proposer
-                focus_partner = (partner if proposer == pov else proposer) if involves_pov else partner
-                f_give = give if focus_actor == proposer else receive
-                f_recv = receive if focus_actor == proposer else give
-
-                classification = _classify_trade(
-                    focus_actor,
-                    focus_partner,
-                    f_give,
-                    f_recv,
-                    deltas,
-                    snap,
-                    is_on_actor_turn=(active_p == focus_actor),
-                    status=status,
-                )
-                scarcity = _scarcity_note(snap, f_give, f_recv)
-                explanation = _format_trade_explanation(
-                    classification,
-                    focus_actor,
-                    focus_partner,
-                    f_give,
-                    f_recv,
-                    deltas,
-                    snap,
-                    active_p,
-                    is_on_pov_turn,
-                    involves_pov,
-                    name_map,
-                )
-            else:
-                past_verb = {"accept": "accepted", "decline": "declined", "counter": "countered"}
-                resp_summary = ", ".join(
-                    f"{name_map[r.actor]} {past_verb.get(r.response, r.response)}" for r in th["responses"]
-                ) or "no takers"
-                explanation = (
-                    f"Offer ({_fmt_bundle(give)} for {_fmt_bundle(receive)}) by {name_map[proposer]} "
-                    f"was {status} ({resp_summary})."
-                )
-
-            trade_analyses.append(
-                TradeAnalysis(
-                    trade_id=tid,
-                    turn=turn,
-                    active_player=active_p,
-                    proposer=proposer,
-                    partner=partner,
-                    status=status,  # type: ignore[arg-type]
-                    give=give,
-                    receive=receive,
-                    responses=th["responses"],
-                    is_on_pov_turn=is_on_pov_turn,
-                    involves_pov=involves_pov,
-                    win_prob_delta=deltas,
-                    classification=classification,
-                    scarcity_note=scarcity,
-                    explanation=explanation,
-                    linked_chat=linked_chat,
-                )
+        trade_analyses.append(
+            TradeAnalysis(
+                trade_id=tid,
+                turn=turn,
+                active_player=active_p,
+                proposer=proposer,
+                partner=partner,
+                status=status,  # type: ignore[arg-type]
+                give=give,
+                receive=receive,
+                responses=th["responses"],
+                is_on_pov_turn=is_on_pov_turn,
+                involves_pov=involves_pov,
+                win_prob_delta=deltas,
+                win_prob_se=trade_se,
+                classification=classification,
+                scarcity_note=scarcity,
+                explanation=explanation,
+                linked_chat=linked_chat,
             )
-        if progress_cb is not None:
-            progress_cb("social", 1, 1)
+        )
 
     if playouts_out is not None:
         playouts_out.append(total_social_playouts)
@@ -1330,123 +1052,3 @@ def _format_trade_explanation(
         f"{name_map[focus_actor]} {deltas[focus_actor]*100:+.1f}%, "
         f"{name_map[focus_partner]} {deltas[focus_partner]*100:+.1f}%."
     )
-
-
-def _evaluate_trade_state_crn(
-    snap: GameState,
-    beliefs: PublicBeliefTracker,
-    proposer: Color,
-    partner: Color,
-    give: Optional[dict[Resource, int]],
-    receive: Optional[dict[Resource, int]],
-    active_player: Optional[Color] = None,
-    rollouts: int = 16,
-    horizon_turns: int = 28,
-    seed: int = 0,
-) -> dict[Color, float]:
-    """Fallback evaluator: sample Bayesian worlds, optionally trade, finish main phase (no double roll)."""
-    accum: dict[Color, float] = {c: 0.0 for c in snap.seat_order}
-    act_p = active_player or snap.active_player
-    for i in range(rollouts):
-        rng = random.Random(seed * 1009 + i * 37)
-        sim = snap.clone()
-        sampled = beliefs.sample_hands(rng)
-        for c, h in sampled.items():
-            if c != beliefs.pov_color:
-                sim.players[c].hand = h
-        if give is not None and receive is not None:
-            sim.execute_domestic_trade(proposer, partner, give, receive, strict=False)
-        _finish_current_main_phase_fallback(sim, act_p, rng)
-        for _ in range(horizon_turns):
-            if sim.phase == "game_over":
-                break
-            _rollout_turn(sim, rng)
-        if sim.winner is not None:
-            for c in sim.seat_order:
-                accum[c] += 1.0 if c == sim.winner else 0.0
-        else:
-            term = analytical_win_probs(sim)
-            for c in sim.seat_order:
-                accum[c] += term[c]
-
-    total = sum(accum.values()) or 1.0
-    return {c: accum[c] / total for c in snap.seat_order}
-
-
-def _scan_missed_trade(
-    state: GameState,
-    beliefs: PublicBeliefTracker,
-    pov: Color,
-    turn: int,
-    trigger: str,
-    bank_give: Optional[Resource],
-    bank_receive: Optional[Resource],
-    name_map: dict[Color, str],
-) -> Optional[MissedTradeAlert]:
-    """Fallback evaluator comparing 1:1 trade against actual 4:1 bank trade or holding cards."""
-    cands = _collect_missed_trade_candidates(state, beliefs, pov, trigger, bank_give, bank_receive)
-    if not cands:
-        return None
-
-    pov_hand = state.players[pov].hand
-    best_alert: Optional[MissedTradeAlert] = None
-    eval_seed = 7700 + turn * 13
-
-    sim_baseline = state.clone()
-    if trigger == "bank_4_to_1" and bank_give is not None and bank_receive is not None:
-        sim_baseline.apply_action_dict(
-            pov,
-            {
-                "kind": "maritime_trade",
-                "give_resource": bank_give,
-                "give_count": 4,
-                "receive_resource": bank_receive,
-                "receive_count": 1,
-            },
-            strict=False,
-        )
-        p0 = _evaluate_trade_state_crn(
-            sim_baseline, beliefs, pov, pov, None, None, active_player=pov, rollouts=10, horizon_turns=28, seed=eval_seed
-        )
-    else:
-        sim_baseline.apply_action_dict(pov, {"kind": "end_turn"}, strict=False)
-        p0 = evaluate_win_probs(sim_baseline, beliefs=beliefs, rollouts=10, horizon_turns=28, seed=eval_seed)
-
-    for partner, give_r, recv_r, prob_has, exp_cnt in cands:
-        p1 = _evaluate_trade_state_crn(
-            state,
-            beliefs,
-            pov,
-            partner,
-            {give_r: 1},
-            {recv_r: 1},
-            active_player=pov,
-            rollouts=10,
-            horizon_turns=28,
-            seed=eval_seed,
-        )
-        dp_pov = round(p1[pov] - p0[pov], 4)
-        dp_part = round(p1[partner] - p0[partner], 4)
-        if dp_pov >= 0.015 and dp_part >= 0.005:
-            expl = (
-                f"{name_map[partner]} (non-leader, {state.public_vp(partner)} public VP) "
-                f"had {prob_has*100:.0f}% posterior odds of holding {recv_r} (~{exp_cnt:.1f} expected). "
-                f"Offering 1 {give_r} → 1 {recv_r} instead of "
-                f"{'banking 4:1' if trigger == 'bank_4_to_1' else 'ending turn on ' + str(sum(pov_hand.values())) + ' cards'} "
-                f"was mutually positive ({dp_pov*100:+.1f}% for you, {dp_part*100:+.1f}% for {name_map[partner]})."
-            )
-            cand = MissedTradeAlert(
-                turn=turn,
-                reason_trigger=trigger,  # type: ignore[arg-type]
-                partner=partner,
-                suggested_give=give_r,
-                suggested_receive=recv_r,
-                pov_delta=dp_pov,
-                partner_delta=dp_part,
-                partner_has_prob=prob_has,
-                explanation=expl,
-            )
-            if best_alert is None or cand.pov_delta > best_alert.pov_delta:
-                best_alert = cand
-
-    return best_alert

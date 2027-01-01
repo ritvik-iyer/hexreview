@@ -1,6 +1,6 @@
 {
   "name": "hexreview-extension",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Unofficial, strictly passive post-game match recorder for Colonist.io (Chrome MV3)",
   "private": true,
   "type": "module",
