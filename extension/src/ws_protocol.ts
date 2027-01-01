@@ -99,7 +99,13 @@ export function inspectColonistFrame(decoded: unknown): ColonistFrameInfo {
     Boolean(gameState && (Array.isArray(gameState.playerUserStates) || asRecord(gameState.playerUserStates))) ||
     Boolean(diff && (Array.isArray(diff.playerUserStates) || asRecord(diff.playerUserStates)));
 
-  let isGameOver = frameType === 43;
+  const hasEndGameState =
+    Boolean(payload.endGameState) ||
+    Boolean(data.endGameState) ||
+    Boolean(gameState?.endGameState) ||
+    Boolean(diff?.endGameState);
+
+  let isGameOver = hasEndGameState;
   let hasDiceRoll = false;
   let hasBoardChange = false;
   let boardFingerprint: string | undefined;
@@ -107,22 +113,26 @@ export function inspectColonistFrame(decoded: unknown): ColonistFrameInfo {
   if (isFullSnapshot && gameState) {
     boardFingerprint = computeBoardFingerprint(gameState);
     const curr = asRecord(gameState.currentState);
-    isGameOver = isGameOver || curr?.turnState === 3 || Boolean(gameState.endGameState);
+    isGameOver = isGameOver || curr?.turnState === 3;
   }
 
   if (isDiff && diff) {
     const curr = asRecord(diff.currentState);
-    isGameOver = isGameOver || curr?.turnState === 3 || Boolean(diff.endGameState);
+    isGameOver = isGameOver || curr?.turnState === 3;
 
     const dice = asRecord(diff.diceState);
     const logState = asRecord(diff.gameLogState);
-    const logHasRoll = logState
-      ? Object.values(logState).some((entry) => {
-          const e = asRecord(entry);
-          const txt = asRecord(e?.text);
-          return txt?.type === 10;
-        })
-      : false;
+    let logHasRoll = false;
+    let logHasWinner = false;
+    if (logState) {
+      for (const entry of Object.values(logState)) {
+        const e = asRecord(entry);
+        const txt = asRecord(e?.text);
+        if (txt?.type === 10) logHasRoll = true;
+        if (txt?.type === 45) logHasWinner = true;
+      }
+    }
+    isGameOver = isGameOver || logHasWinner;
     hasDiceRoll = dice?.diceThrown === true || logHasRoll;
 
     const mapDiff = asRecord(diff.mapState);

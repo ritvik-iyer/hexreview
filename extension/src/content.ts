@@ -62,6 +62,8 @@ const seenFrameSeqs = new Set<number>();
 const recentMetaFrames: Array<{ direction: string; timestamp_ms: number; payload: unknown }> = [];
 const preSnapshotFrames: Array<{ direction: string; timestamp_ms: number; payload: unknown }> = [];
 
+let contextInvalidated = false;
+let chatObserver: MutationObserver | null = null;
 let liveHookReady = false;
 let liveHookVersion: string | undefined;
 const liveSocketsOpened: string[] = [];
@@ -74,6 +76,8 @@ let liveSnapshotCount = 0;
 let liveDiffCount = 0;
 let lastGeneratedGameId = "";
 
+let activeGameSocketUrl = "";
+let lastSyncedFrameCount = 0;
 let gameId = makeSessionGameId(window.location.href);
 let turnCounter = 0;
 let flushTimer: number | null = null;
@@ -83,6 +87,34 @@ let lastDatabaseGameId: string | undefined;
 let chatObserverAttached = false;
 let autoSyncTriggeredForKey = "";
 let recording: RecordedMatch = createEmptyMatch(gameId);
+
+function isContextValid(): boolean {
+  if (contextInvalidated) return false;
+  try {
+    return Boolean(chrome.runtime?.id);
+  } catch {
+    contextInvalidated = true;
+    return false;
+  }
+}
+
+function teardownOnInvalidContext(): void {
+  contextInvalidated = true;
+  if (flushTimer !== null) {
+    window.clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  if (chatObserver) {
+    try {
+      chatObserver.disconnect();
+    } catch {
+      // ignore disconnect failures
+    }
+    chatObserver = null;
+  }
+  window.removeEventListener("message", onWindowMessage);
+  window.removeEventListener("hashchange", checkGameSwitch);
+}
 
 function makeSessionGameId(url: string, dbId?: string): string {
   if (dbId && dbId !== "0") {
@@ -132,6 +164,10 @@ function snapshotDiagnostics(): CaptureDiagnostics {
 }
 
 function sendContentReady(): void {
+  if (!isContextValid()) {
+    teardownOnInvalidContext();
+    return;
+  }
   try {
     window.postMessage(
       { source: CONTENT_READY_SOURCE },
@@ -142,35 +178,114 @@ function sendContentReady(): void {
   }
 }
 
-chrome.storage.local.get(["activeAccount"], (res) => {
+function safeStorageGet(
+  keys: string | string[] | null,
+  callback: (items: Record<string, unknown>) => void
+): void {
+  if (!isContextValid()) {
+    teardownOnInvalidContext();
+    return;
+  }
+  try {
+    chrome.storage.local.get(keys, (items) => {
+      if (!isContextValid()) {
+        teardownOnInvalidContext();
+        return;
+      }
+      callback(items as Record<string, unknown>);
+    });
+  } catch {
+    teardownOnInvalidContext();
+  }
+}
+
+function safeStorageSet(items: Record<string, unknown>, callback?: () => void): void {
+  if (!isContextValid()) {
+    teardownOnInvalidContext();
+    return;
+  }
+  try {
+    chrome.storage.local.set(items, () => {
+      if (!isContextValid()) {
+        teardownOnInvalidContext();
+        return;
+      }
+      callback?.();
+    });
+  } catch {
+    teardownOnInvalidContext();
+  }
+}
+
+function safeStorageRemove(keys: string | string[], callback?: () => void): void {
+  if (!isContextValid()) {
+    teardownOnInvalidContext();
+    return;
+  }
+  try {
+    chrome.storage.local.remove(keys, () => {
+      if (!isContextValid()) {
+        teardownOnInvalidContext();
+        return;
+      }
+      callback?.();
+    });
+  } catch {
+    teardownOnInvalidContext();
+  }
+}
+
+function safeRuntimeSendMessage(message: unknown): void {
+  if (!isContextValid()) {
+    teardownOnInvalidContext();
+    return;
+  }
+  try {
+    chrome.runtime.sendMessage(message).catch(() => {});
+  } catch {
+    teardownOnInvalidContext();
+  }
+}
+
+safeStorageGet(["activeAccount"], (res) => {
   if (typeof res.activeAccount === "string") {
     cachedActiveAccount = res.activeAccount.trim();
   }
 });
 
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== "local") return;
-  if (changes.activeAccount) {
-    const val = changes.activeAccount.newValue;
-    cachedActiveAccount = typeof val === "string" ? val.trim() : "";
+if (isContextValid()) {
+  try {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (!isContextValid()) {
+        teardownOnInvalidContext();
+        return;
+      }
+      if (area !== "local") return;
+      if (changes.activeAccount) {
+        const val = changes.activeAccount.newValue;
+        cachedActiveAccount = typeof val === "string" ? val.trim() : "";
+      }
+      const activeKey = `match:${recording.metadata.gameId}`;
+      const updated = changes[activeKey]?.newValue as RecordedMatch | undefined;
+      if (updated?.metadata) {
+        if (updated.metadata.syncStatus) {
+          recording.metadata.syncStatus = updated.metadata.syncStatus;
+        }
+        if (updated.metadata.syncedMatchId) {
+          recording.metadata.syncedMatchId = updated.metadata.syncedMatchId;
+        }
+        if (updated.metadata.syncedAt) {
+          recording.metadata.syncedAt = updated.metadata.syncedAt;
+        }
+      }
+    });
+  } catch {
+    teardownOnInvalidContext();
   }
-  const activeKey = `match:${recording.metadata.gameId}`;
-  const updated = changes[activeKey]?.newValue as RecordedMatch | undefined;
-  if (updated?.metadata) {
-    if (updated.metadata.syncStatus) {
-      recording.metadata.syncStatus = updated.metadata.syncStatus;
-    }
-    if (updated.metadata.syncedMatchId) {
-      recording.metadata.syncedMatchId = updated.metadata.syncedMatchId;
-    }
-    if (updated.metadata.syncedAt) {
-      recording.metadata.syncedAt = updated.metadata.syncedAt;
-    }
-  }
-});
+}
 
 function pruneStaleLobbyEntries(): void {
-  chrome.storage.local.get(null, (all) => {
+  safeStorageGet(null, (all) => {
     const staleKeys = Object.entries(all)
       .filter(([k, val]) => {
         if (!k.startsWith("match:")) return false;
@@ -179,8 +294,8 @@ function pruneStaleLobbyEntries(): void {
       })
       .map(([k]) => k);
     if (staleKeys.length > 0) {
-      chrome.storage.local.remove(staleKeys, () => {
-        chrome.runtime.sendMessage({ type: "REFRESH_BADGE" }).catch(() => {});
+      safeStorageRemove(staleKeys, () => {
+        safeRuntimeSendMessage({ type: "REFRESH_BADGE" });
       });
     }
   });
@@ -188,28 +303,38 @@ function pruneStaleLobbyEntries(): void {
 
 pruneStaleLobbyEntries();
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (message?.type === "PING_RECORDER_STATUS") {
-    sendResponse({
-      ok: true,
-      hookReady: liveHookReady,
-      hookVersion: liveHookVersion ?? null,
-      socketsOpened: [...liveSocketsOpened],
-      rawWsFrames: liveRawWsFrames,
-      decodedWsFrames: liveDecodedWsFrames,
-      decodeErrors: liveDecodeErrors,
-      lastDecodeError: liveLastDecodeError ?? null,
-      frameTypesSeen: { ...liveFrameTypesSeen },
-      hasSnapshot: Boolean(recording.metadata.hasSnapshot),
-      gameplayEvents: recording.metadata.gameplayEvents ?? 0,
-      storedFrames: recording.ws_frames.length,
-      gameId: recording.metadata.gameId,
-      url: window.location.href,
+if (isContextValid()) {
+  try {
+    chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+      if (!isContextValid()) {
+        teardownOnInvalidContext();
+        return false;
+      }
+      if (message?.type === "PING_RECORDER_STATUS") {
+        sendResponse({
+          ok: true,
+          hookReady: liveHookReady,
+          hookVersion: liveHookVersion ?? null,
+          socketsOpened: [...liveSocketsOpened],
+          rawWsFrames: liveRawWsFrames,
+          decodedWsFrames: liveDecodedWsFrames,
+          decodeErrors: liveDecodeErrors,
+          lastDecodeError: liveLastDecodeError ?? null,
+          frameTypesSeen: { ...liveFrameTypesSeen },
+          hasSnapshot: Boolean(recording.metadata.hasSnapshot),
+          gameplayEvents: recording.metadata.gameplayEvents ?? 0,
+          storedFrames: recording.ws_frames.length,
+          gameId: recording.metadata.gameId,
+          url: window.location.href,
+        });
+        return false;
+      }
+      return false;
     });
-    return false;
+  } catch {
+    teardownOnInvalidContext();
   }
-  return false;
-});
+}
 
 function detectVisibleUsername(): string | undefined {
   if (!document.body) return undefined;
@@ -275,6 +400,10 @@ function createEmptyMatch(id: string): RecordedMatch {
 }
 
 function persistRecording(onComplete?: () => void): string {
+  if (!isContextValid()) {
+    teardownOnInvalidContext();
+    return "";
+  }
   if (!recording.metadata.hasSnapshot) {
     onComplete?.();
     return "";
@@ -291,22 +420,24 @@ function persistRecording(onComplete?: () => void): string {
   recording.metadata.diagnostics = snapshotDiagnostics();
   recording.metadata.eventCount = recording.ws_frames.length + recording.dom_logs.length;
   const key = `match:${recording.metadata.gameId}`;
-  chrome.storage.local.set({ [key]: recording }, () => {
+  safeStorageSet({ [key]: recording }, () => {
     pruneOldMatches();
     onComplete?.();
   });
-  chrome.runtime
-    .sendMessage({
-      type: "RECORDING_PROGRESS",
-      gameId: recording.metadata.gameId,
-      eventCount: recording.metadata.eventCount,
-      status: recording.metadata.status,
-    })
-    .catch(() => {});
+  safeRuntimeSendMessage({
+    type: "RECORDING_PROGRESS",
+    gameId: recording.metadata.gameId,
+    eventCount: recording.metadata.eventCount,
+    status: recording.metadata.status,
+  });
   return key;
 }
 
 function scheduleFlush(): void {
+  if (!isContextValid()) {
+    teardownOnInvalidContext();
+    return;
+  }
   if (!recording.metadata.hasSnapshot) return;
   if (flushTimer !== null) return;
   flushTimer = window.setTimeout(() => {
@@ -327,34 +458,39 @@ function maybeTriggerAutoSync(): void {
   const hasUsefulData =
     Boolean(recording.metadata.hasSnapshot) &&
     ((recording.metadata.gameplayEvents ?? 0) >= 3 || recording.ws_frames.length >= 10);
-  const shouldSync =
-    recording.metadata.status === "completed" &&
-    hasUsefulData &&
-    !recording.metadata.syncedMatchId;
+  const needsSync =
+    !recording.metadata.syncedMatchId || recording.ws_frames.length > lastSyncedFrameCount + 5;
+  const shouldSync = recording.metadata.status === "completed" && hasUsefulData && needsSync;
 
+  const framesAtFlush = recording.ws_frames.length;
   const key = flushNow(() => {
-    if (shouldSync && key && autoSyncTriggeredForKey !== key) {
+    if (shouldSync && key && (autoSyncTriggeredForKey !== key || framesAtFlush > lastSyncedFrameCount + 5)) {
       autoSyncTriggeredForKey = key;
-      chrome.runtime.sendMessage({ type: "AUTO_SYNC_MATCH", key }).catch(() => {});
+      lastSyncedFrameCount = framesAtFlush;
+      safeRuntimeSendMessage({ type: "AUTO_SYNC_MATCH", key });
     }
   });
 }
 
 function pruneOldMatches(): void {
-  chrome.storage.local.get(null, (all) => {
+  safeStorageGet(null, (all) => {
     const keys = Object.keys(all).filter((k) => k.startsWith("match:"));
     if (keys.length <= MAX_STORED_MATCHES) return;
     keys.sort((a, b) => {
-      const ta = Date.parse(all[a]?.metadata?.created_at ?? "0");
-      const tb = Date.parse(all[b]?.metadata?.created_at ?? "0");
+      const ta = Date.parse((all[a] as RecordedMatch | undefined)?.metadata?.created_at ?? "0");
+      const tb = Date.parse((all[b] as RecordedMatch | undefined)?.metadata?.created_at ?? "0");
       return tb - ta;
     });
     const toDelete = keys.slice(MAX_STORED_MATCHES);
-    chrome.storage.local.remove(toDelete);
+    safeStorageRemove(toDelete);
   });
 }
 
 function checkGameSwitch(): void {
+  if (!isContextValid()) {
+    teardownOnInvalidContext();
+    return;
+  }
   const urlId = extractGameIdFromUrl(window.location.href);
   if (!urlId.startsWith("game-") && urlId !== gameId) {
     gameId = urlId;
@@ -367,15 +503,18 @@ function checkGameSwitch(): void {
       deduper.reset();
       currentBoardFingerprint = undefined;
       autoSyncTriggeredForKey = "";
+      activeGameSocketUrl = "";
+      lastSyncedFrameCount = 0;
       recording = createEmptyMatch(urlId);
     }
   }
 }
 
-window.addEventListener("hashchange", checkGameSwitch);
-
-// Attach listener BEFORE sending CONTENT_READY_SOURCE so we never miss hook_ready or early frames.
-window.addEventListener("message", (event: MessageEvent) => {
+function onWindowMessage(event: MessageEvent): void {
+  if (!isContextValid()) {
+    teardownOnInvalidContext();
+    return;
+  }
   if (event.source !== window || !event.data || event.data.source !== WS_SOURCE) {
     return;
   }
@@ -422,8 +561,16 @@ window.addEventListener("message", (event: MessageEvent) => {
   checkGameSwitch();
 
   if (event.data.event === "socket_close") {
+    // Ignore secondary lobby/chat/analytics sockets closing mid-game.
+    const isActiveGameSocket =
+      activeGameSocketUrl.length > 0 && event.data.url === activeGameSocketUrl;
     const gameplay = recording.metadata.gameplayEvents ?? 0;
-    if (recording.metadata.hasSnapshot && recording.metadata.status !== "completed" && gameplay >= 5) {
+    if (
+      isActiveGameSocket &&
+      recording.metadata.hasSnapshot &&
+      recording.metadata.status !== "completed" &&
+      gameplay >= 8
+    ) {
       recording.metadata.status = "completed";
       maybeTriggerAutoSync();
     }
@@ -481,6 +628,8 @@ window.addEventListener("message", (event: MessageEvent) => {
       turnCounter = 0;
       deduper.reset();
       autoSyncTriggeredForKey = "";
+      lastSyncedFrameCount = 0;
+      activeGameSocketUrl = typeof event.data.url === "string" ? event.data.url : "";
       currentBoardFingerprint = info.boardFingerprint;
       recording = createEmptyMatch(nextId);
       recording.metadata.hasSnapshot = true;
@@ -489,16 +638,13 @@ window.addEventListener("message", (event: MessageEvent) => {
         recording.ws_frames.push(mf);
       }
       preSnapshotFrames.length = 0;
+    } else if (!activeGameSocketUrl && typeof event.data.url === "string") {
+      activeGameSocketUrl = event.data.url;
     }
     if (recording.ws_frames.length < MAX_MATCH_WS_FRAMES) {
       recording.ws_frames.push(entry);
     }
     flushNow();
-    return;
-  }
-
-  // Once a match is completed, ignore trailing non-snapshot frames so sync status is never clobbered.
-  if (recording.metadata.status === "completed") {
     return;
   }
 
@@ -508,6 +654,16 @@ window.addEventListener("message", (event: MessageEvent) => {
       preSnapshotFrames.push(entry);
     }
     return;
+  }
+
+  // If a real gameplay diff arrives after a spurious/reconnect completion, resume recording
+  // instead of silently dropping turns; ignore non-gameplay trailing frames so syncStatus stays clean.
+  if (recording.metadata.status === "completed") {
+    if (!info.isDiff && !info.hasDiceRoll && !info.hasBoardChange) {
+      return;
+    }
+    recording.metadata.status = "recording";
+    autoSyncTriggeredForKey = "";
   }
 
   // Track real gameplay progression for smart completion & auto-sync gating
@@ -531,13 +687,17 @@ window.addEventListener("message", (event: MessageEvent) => {
     return;
   }
   scheduleFlush();
-});
+}
+
+window.addEventListener("hashchange", checkGameSwitch);
+// Attach listener BEFORE sending CONTENT_READY_SOURCE so we never miss hook_ready or early frames.
+window.addEventListener("message", onWindowMessage);
 
 // Signal MAIN-world ws_hook.js immediately and retry briefly in case content.js ran first.
 sendContentReady();
 for (const delayMs of [200, 1000, 3000]) {
   window.setTimeout(() => {
-    if (!liveHookReady) {
+    if (!liveHookReady && isContextValid()) {
       sendContentReady();
     }
   }, delayMs);
@@ -563,7 +723,11 @@ function extractTextWithImgAlt(node: Node): string {
 }
 
 function scanLogNode(el: Element): void {
-  if (!recording.metadata.hasSnapshot || recording.metadata.status === "completed") {
+  if (!isContextValid()) {
+    teardownOnInvalidContext();
+    return;
+  }
+  if (!recording.metadata.hasSnapshot) {
     return;
   }
   const dataIndex = el.getAttribute("data-index") ?? "";
@@ -579,7 +743,8 @@ function scanLogNode(el: Element): void {
   const entry = parseDomLogLine(text, dataIndex, turnCounter, Date.now());
   if (entry) {
     recording.dom_logs.push(entry);
-    if (/won the game/i.test(text)) {
+    // Only system game logs (never player chat messages!) may trigger match completion.
+    if (entry.kind === "log" && /won the game/i.test(text)) {
       recording.metadata.status = "completed";
       maybeTriggerAutoSync();
       return;
@@ -589,9 +754,17 @@ function scanLogNode(el: Element): void {
 }
 
 function attachChatObserver(): void {
+  if (!isContextValid()) {
+    teardownOnInvalidContext();
+    return;
+  }
   if (chatObserverAttached || !document.body) return;
   chatObserverAttached = true;
-  const observer = new MutationObserver((mutations) => {
+  chatObserver = new MutationObserver((mutations) => {
+    if (!isContextValid()) {
+      teardownOnInvalidContext();
+      return;
+    }
     for (const m of mutations) {
       for (const node of m.addedNodes) {
         if (!(node instanceof Element)) continue;
@@ -602,7 +775,7 @@ function attachChatObserver(): void {
       }
     }
   });
-  observer.observe(document.body, { childList: true, subtree: true });
+  chatObserver.observe(document.body, { childList: true, subtree: true });
 }
 
 if (document.body) {

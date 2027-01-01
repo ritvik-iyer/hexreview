@@ -247,3 +247,69 @@ def test_colonist_live_final_setup_road_in_turn_state_transition_diff():
     assert turn7.phase == "setup"
     assert sum(p.settlements_count for p in turn7.players_state.values()) == 8
     assert sum(p.roads_count for p in turn7.players_state.values()) == 8
+
+
+def test_colonist_live_end_game_state_players_and_log_type_45_winner():
+    """Verify endGameState.players winningPlayer + hidden VP and type=45 resolve exact winner."""
+    live = json.loads((FIXTURES_DIR / "sample_colonist_live_msgpack.json").read_text())
+    snap = next(f for f in live["ws_frames"] if f["payload"].get("data", {}).get("type") == 4)
+
+    # Case 1: endGameState.players reveals hidden VP cards making player 3 winner despite public tie
+    capture_end_players = {
+        "format": "colonist_raw",
+        "metadata": {"gameId": "endstate-players-test", "account": "Alex"},
+        "ws_frames": [
+            snap,
+            {"direction": "in", "timestamp_ms": 1000, "payload": {"id": "130", "data": {"type": 91, "payload": {"diff": {
+                "currentState": {"turnState": 2, "actionState": 0, "currentTurnPlayerColor": 1},
+                "diceState": {"dice1": 3, "dice2": 4, "diceThrown": True},
+                "gameLogState": {"10": {"from": 1, "text": {"type": 10, "playerColor": 1, "firstDice": 3, "secondDice": 4}}},
+            }}}}},
+            {"direction": "in", "timestamp_ms": 2000, "payload": {"id": "130", "data": {"type": 91, "payload": {"diff": {
+                "playerStates": {
+                    "1": {"victoryPointsState": {"0": 8}},
+                    "2": {"victoryPointsState": {"0": 8}},
+                    "3": {"victoryPointsState": {"0": 8}},
+                    "4": {"victoryPointsState": {"0": 6}},
+                },
+                "endGameState": {
+                    "players": {
+                        "1": {"color": 1, "rank": 2, "winningPlayer": False, "victoryPoints": {"0": 8}},
+                        "2": {"color": 2, "rank": 3, "winningPlayer": False, "victoryPoints": {"0": 8}},
+                        "3": {"color": 3, "rank": 1, "winningPlayer": True, "victoryPoints": {"0": 5, "1": 1, "2": 1, "4": 1}},
+                        "4": {"color": 4, "rank": 4, "winningPlayer": False, "victoryPoints": {"0": 6}},
+                    }
+                },
+            }}}}},
+        ],
+        "dom_logs": [],
+    }
+    trace1 = detect_and_normalize(capture_end_players)
+    go1 = next(ev for ev in trace1.events if ev.type == "game_over")
+    assert go1.winner == "orange"
+    assert go1.final_vp["orange"] == 10
+
+    # Case 2: gameLogState type=45 resolves explicit winner even without endGameState
+    capture_log45 = {
+        "format": "colonist_raw",
+        "metadata": {"gameId": "log45-winner-test", "account": "Alex"},
+        "ws_frames": [
+            snap,
+            {"direction": "in", "timestamp_ms": 1000, "payload": {"id": "130", "data": {"type": 91, "payload": {"diff": {
+                "currentState": {"turnState": 2, "actionState": 0, "currentTurnPlayerColor": 1},
+                "diceState": {"dice1": 2, "dice2": 5, "diceThrown": True},
+                "gameLogState": {"10": {"from": 1, "text": {"type": 10, "playerColor": 1, "firstDice": 2, "secondDice": 5}}},
+            }}}}},
+            {"direction": "in", "timestamp_ms": 2000, "payload": {"id": "130", "data": {"type": 91, "payload": {"diff": {
+                "playerStates": {
+                    "1": {"victoryPointsState": {"0": 8}},
+                    "2": {"victoryPointsState": {"0": 8}},
+                },
+                "gameLogState": {"11": {"from": 2, "text": {"type": 45, "playerColor": 2}}},
+            }}}}},
+        ],
+        "dom_logs": [],
+    }
+    trace2 = detect_and_normalize(capture_log45)
+    go2 = next(ev for ev in trace2.events if ev.type == "game_over")
+    assert go2.winner == "blue"

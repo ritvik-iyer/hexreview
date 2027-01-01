@@ -96,10 +96,29 @@ test("inspectColonistFrame handles structural snapshots, zero databaseGameId, fr
   assert.equal(structuralSnap.isFullSnapshot, true);
   assert.equal(structuralSnap.databaseGameId, undefined);
 
-  const summaryEnd = inspectColonistFrame({
+  const nonEndType43 = inspectColonistFrame({
     id: "130",
     data: { type: "43", payload: { winners: [1] } },
   });
-  assert.equal(summaryEnd.frameType, 43);
-  assert.equal(summaryEnd.isGameOver, true);
+  assert.equal(nonEndType43.frameType, 43);
+  assert.equal(nonEndType43.isGameOver, false);
+
+  const logWinner45 = inspectColonistFrame({
+    id: "130",
+    data: {
+      type: 91,
+      payload: {
+        diff: {
+          gameLogState: { "99": { from: 1, text: { type: 45, playerColor: 1 } } },
+        },
+      },
+    },
+  });
+  assert.equal(logWinner45.isGameOver, true);
+
+  const payloadEndState = inspectColonistFrame({
+    id: "130",
+    data: { type: 42, payload: { endGameState: { players: { "1": { winningPlayer: true } } } } },
+  });
+  assert.equal(payloadEndState.isGameOver, true);
 });

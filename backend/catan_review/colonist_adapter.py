@@ -140,6 +140,7 @@ COLONIST_SCHEMA_MAP: dict[str, Any] = {
         20: "play_dev",
         21: "yop_cards",
         44: "turn_divider",
+        45: "game_winner",
         47: "resource_gain",
         55: "discard",
         86: "monopoly",
@@ -872,7 +873,11 @@ def _parse_colonist_live_ws(
                 }
             )
 
-    def _emit_game_over(ts_ms: int) -> None:
+    def _emit_game_over(
+        ts_ms: int,
+        end_game_state: Optional[dict[str, Any]] = None,
+        explicit_winner: Optional[Color] = None,
+    ) -> None:
         nonlocal game_over_emitted
         if game_over_emitted:
             return
@@ -881,7 +886,30 @@ def _parse_colonist_live_ws(
             cc = map_color(ck)
             if cc is not None and isinstance(ps, dict):
                 final_vp[cc] = _compute_colonist_vp(ps)
-        winner = max(final_vp, key=lambda c: final_vp[c])
+
+        resolved_winner = explicit_winner
+        if isinstance(end_game_state, dict):
+            end_players = end_game_state.get("players")
+            if isinstance(end_players, dict):
+                for ck, pdata in end_players.items():
+                    if not isinstance(pdata, dict):
+                        continue
+                    cc = map_color(pdata.get("color", ck))
+                    if cc is None:
+                        continue
+                    raw_vps = pdata.get("victoryPoints")
+                    if isinstance(raw_vps, dict):
+                        revealed_vp = _compute_colonist_vp({"victoryPointsState": raw_vps})
+                        final_vp[cc] = max(final_vp[cc], revealed_vp)
+                    if resolved_winner is None and (
+                        pdata.get("winningPlayer") is True
+                        or _safe_int(pdata.get("rank"), None) == 1
+                    ):
+                        resolved_winner = cc
+            if resolved_winner is None and end_game_state.get("winner") is not None:
+                resolved_winner = map_color(end_game_state.get("winner"))
+
+        winner = resolved_winner or max(final_vp, key=lambda c: final_vp[c])
         emit(
             {
                 "type": "game_over",
@@ -917,6 +945,8 @@ def _parse_colonist_live_ws(
             _deep_merge(state, inner_payload["gameState"])
             continue
         if data_type != ft["diff"] or not isinstance(inner_payload.get("diff"), dict):
+            if not game_over_emitted and isinstance(inner_payload.get("endGameState"), dict):
+                _emit_game_over(ts_ms, end_game_state=inner_payload["endGameState"])
             continue
 
         diff = inner_payload["diff"]
@@ -1067,6 +1097,7 @@ def _parse_colonist_live_ws(
         diff_steal_indices: list[int] = []
         diff_steal_revealed = False
         diff_steal_victim: Optional[Color] = None
+        diff_winner_color: Optional[Color] = None
 
         for _, lv in new_logs:
             txt = lv.get("text")
@@ -1316,6 +1347,9 @@ def _parse_colonist_live_ws(
                     }
                 )
 
+            elif ltype == "game_winner":
+                diff_winner_color = map_color(txt.get("playerColor", lv.get("from")))
+
         # 7. Dice fallback if no type=10 log appeared in this diff
         if not turn_rolled and isinstance(diff.get("diceState"), dict):
             ds = state.get("diceState") or {}
@@ -1543,8 +1577,15 @@ def _parse_colonist_live_ws(
                 )
 
         # 12. Game Over detection
-        if not game_over_emitted and (new_turn_state == 3 or bool(diff.get("endGameState"))):
-            _emit_game_over(ts_ms)
+        end_state = diff.get("endGameState") if isinstance(diff.get("endGameState"), dict) else None
+        if not game_over_emitted and (
+            end_state is not None or diff_winner_color is not None or new_turn_state == 3
+        ):
+            _emit_game_over(
+                ts_ms,
+                end_game_state=end_state,
+                explicit_winner=diff_winner_color,
+            )
 
         prev_action_state = new_action_state
 
