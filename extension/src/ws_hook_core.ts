@@ -10,7 +10,7 @@
 import { safeDecodeFrame } from "./ws_decode.ts";
 import { inspectColonistFrame, isNoiseFrame } from "./ws_protocol.ts";
 
-export const HOOK_VERSION = "0.2.1";
+export const HOOK_VERSION = "0.2.2";
 export const MESSAGE_SOURCE = "colonist-review-ws";
 export const CONTENT_READY_SOURCE = "colonist-review-content-ready";
 

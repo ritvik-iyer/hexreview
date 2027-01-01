@@ -228,7 +228,15 @@ export const WinProbChart: React.FC<WinProbChartProps> = ({
             id="btn-opening-draft"
             type="button"
             className="btn btn-secondary btn-sm"
-            onClick={() => onSelectIndex(Math.min(7, timeline.length - 1))}
+            onClick={() => {
+              let lastSetupIdx = 0;
+              for (let i = 0; i < timeline.length; i += 1) {
+                if (timeline[i].phase === "setup") {
+                  lastSetupIdx = i;
+                }
+              }
+              onSelectIndex(currentIndex === 0 && lastSetupIdx > 0 ? lastSetupIdx : 0);
+            }}
           >
             Draft
           </button>

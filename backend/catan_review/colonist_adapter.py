@@ -813,6 +813,8 @@ def _parse_colonist_live_ws(
 
     setup_settlements: dict[Color, int] = {c: 0 for c in COLORS}
     setup_roads: dict[Color, int] = {c: 0 for c in COLORS}
+    setup_pick_count = 0
+    active_setup_turn: dict[Color, int] = {}
     seen_log_keys: set[str] = {str(k) for k in (state.get("gameLogState") or {}).keys()}
     seen_chat_keys_idx: set[str] = {str(k) for k in (state.get("gameChatState") or {}).keys()}
     seen_chat_dedup: set[tuple[int, str, str]] = set()
@@ -836,10 +838,14 @@ def _parse_colonist_live_ws(
         vid = corner_key_to_vid.get(str(cid_k))
         if owner is not None and vid is not None:
             setup_settlements[owner] = min(2, setup_settlements[owner] + 1)
+            pick_turn = setup_pick_count
+            setup_pick_count += 1
+            active_setup_turn[owner] = pick_turn
+            current_turn = pick_turn
             emit(
                 {
                     "type": "setup_settlement",
-                    "turn": 0,
+                    "turn": pick_turn,
                     "actor": owner,
                     "timestamp_ms": 0,
                     "vertex_id": vid,
@@ -847,17 +853,18 @@ def _parse_colonist_live_ws(
                 }
             )
             if _safe_int(c.get("buildingType"), 1) == 2:
-                emit({"type": "build_city", "turn": 1, "actor": owner, "timestamp_ms": 0, "vertex_id": vid})
+                emit({"type": "build_city", "turn": max(1, setup_pick_count), "actor": owner, "timestamp_ms": 0, "vertex_id": vid})
 
     for eid_k, e in sorted(((state.get("mapState") or {}).get("tileEdgeStates") or {}).items(), key=lambda kv: _numeric_sort_key(kv[0])):
         owner = map_color(e.get("owner")) if isinstance(e, dict) else None
         eid = edge_key_to_eid.get(str(eid_k))
         if owner is not None and eid is not None:
             setup_roads[owner] = min(2, setup_roads[owner] + 1)
+            pick_turn = active_setup_turn.get(owner, max(0, setup_pick_count - 1))
             emit(
                 {
                     "type": "setup_road",
-                    "turn": 0,
+                    "turn": pick_turn,
                     "actor": owner,
                     "timestamp_ms": 0,
                     "edge_id": eid,
@@ -966,14 +973,78 @@ def _parse_colonist_live_ws(
             for _, lv in new_logs
         )
 
+        # 4.5. Emit setup pieces BEFORE phase transition so the final setup road
+        # arriving in the same diff as turnState=1 is never mis-classified as paid build_road.
+        emitted_setup_corners: set[str] = set()
+        emitted_setup_edges: set[str] = set()
+        diff_map = diff.get("mapState") if isinstance(diff.get("mapState"), dict) else {}
+        curr_map = state.get("mapState") or {}
+        if in_setup:
+            for cid_k in sorted((diff_map.get("tileCornerStates") or {}).keys(), key=_numeric_sort_key):
+                ck_str = str(cid_k)
+                curr_c = (curr_map.get("tileCornerStates") or {}).get(cid_k)
+                if not isinstance(curr_c, dict):
+                    continue
+                prev_owner_raw, _ = prev_corners.get(ck_str, (None, None))
+                prev_owner = map_color(prev_owner_raw)
+                curr_owner = map_color(curr_c.get("owner"))
+                vid = corner_key_to_vid.get(ck_str)
+                if curr_owner is None or vid is None or prev_owner is not None:
+                    continue
+                if setup_settlements[curr_owner] < 2:
+                    setup_settlements[curr_owner] += 1
+                    pick_turn = setup_pick_count
+                    setup_pick_count += 1
+                    active_setup_turn[curr_owner] = pick_turn
+                    current_turn = pick_turn
+                    emit(
+                        {
+                            "type": "setup_settlement",
+                            "turn": pick_turn,
+                            "actor": curr_owner,
+                            "timestamp_ms": ts_ms,
+                            "vertex_id": vid,
+                            "round_num": setup_settlements[curr_owner],
+                        }
+                    )
+                    emitted_setup_corners.add(ck_str)
+
+            for eid_k in sorted((diff_map.get("tileEdgeStates") or {}).keys(), key=_numeric_sort_key):
+                ek_str = str(eid_k)
+                curr_e = (curr_map.get("tileEdgeStates") or {}).get(eid_k)
+                if not isinstance(curr_e, dict):
+                    continue
+                prev_owner = map_color(prev_edges.get(ek_str))
+                curr_owner = map_color(curr_e.get("owner"))
+                eid = edge_key_to_eid.get(ek_str)
+                if curr_owner is None or eid is None or prev_owner is not None:
+                    continue
+                if setup_roads[curr_owner] < 2:
+                    setup_roads[curr_owner] += 1
+                    pick_turn = active_setup_turn.get(curr_owner, max(0, setup_pick_count - 1))
+                    current_turn = pick_turn
+                    emit(
+                        {
+                            "type": "setup_road",
+                            "turn": pick_turn,
+                            "actor": curr_owner,
+                            "timestamp_ms": ts_ms,
+                            "edge_id": eid,
+                            "round_num": setup_roads[curr_owner],
+                        }
+                    )
+                    emitted_setup_edges.add(ek_str)
+
         # 5. Handle phase/turn transitions before emitting main-phase events
         if in_setup and (new_turn_state >= 1 or has_roll_log):
             in_setup = False
-            current_turn = 1
+            current_turn = max(1, setup_pick_count)
             turn_rolled = False
             prev_completed_turns = new_completed_turns
             prev_turn_color = new_turn_color
         elif not in_setup:
+            if not turn_rolled:
+                prev_turn_color = new_turn_color
             if new_completed_turns > prev_completed_turns or (new_turn_color != prev_turn_color and turn_rolled):
                 flush_pending_dev()
                 if current_turn >= 1:
@@ -1010,7 +1081,7 @@ def _parse_colonist_live_ws(
             if ltype == "roll":
                 if in_setup:
                     in_setup = False
-                    current_turn = 1
+                    current_turn = max(1, setup_pick_count)
                 if not turn_rolled:
                     d1 = _safe_int(txt.get("firstDice", txt.get("dice1")), 3) or 3
                     d2 = _safe_int(txt.get("secondDice", txt.get("dice2")), 3) or 3
@@ -1027,6 +1098,7 @@ def _parse_colonist_live_ws(
                             "total": d1 + d2,
                         }
                     )
+                    prev_turn_color = actor
                     turn_rolled = True
 
             elif ltype == "move_robber":
@@ -1257,7 +1329,7 @@ def _parse_colonist_live_ws(
                 if dice_changed:
                     if in_setup:
                         in_setup = False
-                        current_turn = 1
+                        current_turn = max(1, setup_pick_count)
                     d1 = max(1, min(6, d1))
                     d2 = max(1, min(6, d2))
                     emit(
@@ -1271,6 +1343,7 @@ def _parse_colonist_live_ws(
                             "total": d1 + d2,
                         }
                     )
+                    prev_turn_color = new_turn_color
                     turn_rolled = True
 
         # 8. Robber movement diff (ensure move_robber precedes any steal from this same diff)
@@ -1294,11 +1367,11 @@ def _parse_colonist_live_ws(
                 events.append(rob_ev)
             last_move_robber_event = rob_ev
 
-        # 9. Board piece diffs (corners & edges)
-        diff_map = diff.get("mapState") if isinstance(diff.get("mapState"), dict) else {}
-        curr_map = state.get("mapState") or {}
+        # 9. Board piece diffs (corners & edges — setup pieces already handled in Step 4.5)
         for cid_k in sorted((diff_map.get("tileCornerStates") or {}).keys(), key=_numeric_sort_key):
             ck_str = str(cid_k)
+            if ck_str in emitted_setup_corners:
+                continue
             curr_c = (curr_map.get("tileCornerStates") or {}).get(cid_k)
             if not isinstance(curr_c, dict):
                 continue
@@ -1310,28 +1383,15 @@ def _parse_colonist_live_ws(
             if curr_owner is None or vid is None:
                 continue
             if prev_owner is None:
-                if in_setup and setup_settlements[curr_owner] < 2:
-                    setup_settlements[curr_owner] += 1
-                    emit(
-                        {
-                            "type": "setup_settlement",
-                            "turn": 0,
-                            "actor": curr_owner,
-                            "timestamp_ms": ts_ms,
-                            "vertex_id": vid,
-                            "round_num": setup_settlements[curr_owner],
-                        }
-                    )
-                else:
-                    emit(
-                        {
-                            "type": "build_settlement",
-                            "turn": max(1, current_turn),
-                            "actor": curr_owner,
-                            "timestamp_ms": ts_ms,
-                            "vertex_id": vid,
-                        }
-                    )
+                emit(
+                    {
+                        "type": "build_settlement",
+                        "turn": max(1, current_turn),
+                        "actor": curr_owner,
+                        "timestamp_ms": ts_ms,
+                        "vertex_id": vid,
+                    }
+                )
             elif _safe_int(prev_btype, None) == 1 and curr_btype == 2:
                 emit(
                     {
@@ -1345,6 +1405,8 @@ def _parse_colonist_live_ws(
 
         for eid_k in sorted((diff_map.get("tileEdgeStates") or {}).keys(), key=_numeric_sort_key):
             ek_str = str(eid_k)
+            if ek_str in emitted_setup_edges:
+                continue
             curr_e = (curr_map.get("tileEdgeStates") or {}).get(eid_k)
             if not isinstance(curr_e, dict):
                 continue
@@ -1353,32 +1415,19 @@ def _parse_colonist_live_ws(
             eid = edge_key_to_eid.get(ek_str)
             if curr_owner is None or eid is None or prev_owner is not None:
                 continue
-            if in_setup and setup_roads[curr_owner] < 2:
-                setup_roads[curr_owner] += 1
-                emit(
-                    {
-                        "type": "setup_road",
-                        "turn": 0,
-                        "actor": curr_owner,
-                        "timestamp_ms": ts_ms,
-                        "edge_id": eid,
-                        "round_num": setup_roads[curr_owner],
-                    }
-                )
-            else:
-                is_free = (prev_action in free_road_states) or (free_roads_left[curr_owner] > 0)
-                if free_roads_left[curr_owner] > 0:
-                    free_roads_left[curr_owner] -= 1
-                emit(
-                    {
-                        "type": "build_road",
-                        "turn": max(1, current_turn),
-                        "actor": curr_owner,
-                        "timestamp_ms": ts_ms,
-                        "edge_id": eid,
-                        "free": is_free,
-                    }
-                )
+            is_free = (prev_action in free_road_states) or (free_roads_left[curr_owner] > 0)
+            if free_roads_left[curr_owner] > 0:
+                free_roads_left[curr_owner] -= 1
+            emit(
+                {
+                    "type": "build_road",
+                    "turn": max(1, current_turn),
+                    "actor": curr_owner,
+                    "timestamp_ms": ts_ms,
+                    "edge_id": eid,
+                    "free": is_free,
+                }
+            )
 
         # 10. Trade offer & response diffs
         diff_trade = diff.get("tradeState") if isinstance(diff.get("tradeState"), dict) else {}

@@ -65,9 +65,9 @@ export const TurnInspector: React.FC<TurnInspectorProps> = ({
   const nameMap: Record<string, string> = Object.fromEntries(players.map((p) => [p.color, p.name]));
   const seatOrder: Color[] = players.map((p) => p.color);
 
-  const placementForTurn = snapshot.phase === "setup"
-    ? placements.find((p) => p.turn === snapshot.turn)
-    : undefined;
+  const placementsForTurn = snapshot.phase === "setup"
+    ? placements.filter((p) => p.turn === snapshot.turn)
+    : [];
 
   const formattedEvents = snapshot.events
     .filter((ev) => ev.type !== "end_turn" && ev.type !== "chat_message")
@@ -125,17 +125,17 @@ export const TurnInspector: React.FC<TurnInspectorProps> = ({
         <div className="coach-note-box">{snapshot.coach_note}</div>
       </div>
 
-      {placementForTurn && (
-        <div>
+      {placementsForTurn.length > 0 && placementsForTurn.map((placement) => (
+        <div key={`placement-${placement.pick_index}`}>
           <h3 className="section-label">
-            Opening Draft Pick #{placementForTurn.pick_index + 1} · Grade {placementForTurn.grade}
+            Opening Draft Pick #{placement.pick_index + 1} · {nameMap[placement.player] ?? placement.player} · Grade {placement.grade}
           </h3>
           <p className="social-copy" style={{ marginBottom: 8 }}>
-            {placementForTurn.note}
+            {placement.note}
           </p>
           <div className="alt-list">
-            {placementForTurn.top_alternatives.map((cand) => {
-              const cid = `place-${cand.vertex_id}`;
+            {placement.top_alternatives.map((cand) => {
+              const cid = `place-${placement.pick_index}-${cand.vertex_id}`;
               const label = `${cand.win_prob_delta >= 0 ? "+" : ""}${(cand.win_prob_delta * 100).toFixed(1)}%`;
               const targets: HighlightTarget[] = [
                 { kind: "vertex", vertex_id: cand.vertex_id, label: `V${cand.vertex_id}` },
@@ -168,9 +168,9 @@ export const TurnInspector: React.FC<TurnInspectorProps> = ({
             })}
           </div>
         </div>
-      )}
+      ))}
 
-      {!placementForTurn && snapshot.alternatives.length > 0 && (
+      {placementsForTurn.length === 0 && snapshot.alternatives.length > 0 && (
         <div>
           <h3 className="section-label">Engine Alternatives (Hover to preview)</h3>
           <div className="alt-list">

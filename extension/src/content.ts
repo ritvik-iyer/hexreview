@@ -149,11 +149,44 @@ chrome.storage.local.get(["activeAccount"], (res) => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && changes.activeAccount) {
+  if (area !== "local") return;
+  if (changes.activeAccount) {
     const val = changes.activeAccount.newValue;
     cachedActiveAccount = typeof val === "string" ? val.trim() : "";
   }
+  const activeKey = `match:${recording.metadata.gameId}`;
+  const updated = changes[activeKey]?.newValue as RecordedMatch | undefined;
+  if (updated?.metadata) {
+    if (updated.metadata.syncStatus) {
+      recording.metadata.syncStatus = updated.metadata.syncStatus;
+    }
+    if (updated.metadata.syncedMatchId) {
+      recording.metadata.syncedMatchId = updated.metadata.syncedMatchId;
+    }
+    if (updated.metadata.syncedAt) {
+      recording.metadata.syncedAt = updated.metadata.syncedAt;
+    }
+  }
 });
+
+function pruneStaleLobbyEntries(): void {
+  chrome.storage.local.get(null, (all) => {
+    const staleKeys = Object.entries(all)
+      .filter(([k, val]) => {
+        if (!k.startsWith("match:")) return false;
+        const meta = (val as RecordedMatch | undefined)?.metadata;
+        return meta?.hasSnapshot === false && meta?.status === "recording" && !meta?.syncedMatchId;
+      })
+      .map(([k]) => k);
+    if (staleKeys.length > 0) {
+      chrome.storage.local.remove(staleKeys, () => {
+        chrome.runtime.sendMessage({ type: "REFRESH_BADGE" }).catch(() => {});
+      });
+    }
+  });
+}
+
+pruneStaleLobbyEntries();
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "PING_RECORDER_STATUS") {
@@ -241,7 +274,11 @@ function createEmptyMatch(id: string): RecordedMatch {
   };
 }
 
-function persistRecording(): string {
+function persistRecording(onComplete?: () => void): string {
+  if (!recording.metadata.hasSnapshot) {
+    onComplete?.();
+    return "";
+  }
   const acct = cachedActiveAccount || recording.metadata.account || detectVisibleUsername();
   if (acct) {
     recording.metadata.account = acct;
@@ -256,6 +293,7 @@ function persistRecording(): string {
   const key = `match:${recording.metadata.gameId}`;
   chrome.storage.local.set({ [key]: recording }, () => {
     pruneOldMatches();
+    onComplete?.();
   });
   chrome.runtime
     .sendMessage({
@@ -269,6 +307,7 @@ function persistRecording(): string {
 }
 
 function scheduleFlush(): void {
+  if (!recording.metadata.hasSnapshot) return;
   if (flushTimer !== null) return;
   flushTimer = window.setTimeout(() => {
     flushTimer = null;
@@ -276,28 +315,29 @@ function scheduleFlush(): void {
   }, 1500);
 }
 
-function flushNow(): string {
+function flushNow(onComplete?: () => void): string {
   if (flushTimer !== null) {
     window.clearTimeout(flushTimer);
     flushTimer = null;
   }
-  return persistRecording();
+  return persistRecording(onComplete);
 }
 
 function maybeTriggerAutoSync(): void {
-  const key = flushNow();
   const hasUsefulData =
     Boolean(recording.metadata.hasSnapshot) &&
     ((recording.metadata.gameplayEvents ?? 0) >= 3 || recording.ws_frames.length >= 10);
-  if (
+  const shouldSync =
     recording.metadata.status === "completed" &&
     hasUsefulData &&
-    !recording.metadata.syncedMatchId &&
-    autoSyncTriggeredForKey !== key
-  ) {
-    autoSyncTriggeredForKey = key;
-    chrome.runtime.sendMessage({ type: "AUTO_SYNC_MATCH", key }).catch(() => {});
-  }
+    !recording.metadata.syncedMatchId;
+
+  const key = flushNow(() => {
+    if (shouldSync && key && autoSyncTriggeredForKey !== key) {
+      autoSyncTriggeredForKey = key;
+      chrome.runtime.sendMessage({ type: "AUTO_SYNC_MATCH", key }).catch(() => {});
+    }
+  });
 }
 
 function pruneOldMatches(): void {
@@ -383,7 +423,7 @@ window.addEventListener("message", (event: MessageEvent) => {
 
   if (event.data.event === "socket_close") {
     const gameplay = recording.metadata.gameplayEvents ?? 0;
-    if (recording.metadata.hasSnapshot && gameplay >= 5) {
+    if (recording.metadata.hasSnapshot && recording.metadata.status !== "completed" && gameplay >= 5) {
       recording.metadata.status = "completed";
       maybeTriggerAutoSync();
     }
@@ -434,6 +474,7 @@ window.addEventListener("message", (event: MessageEvent) => {
         info.boardFingerprint !== currentBoardFingerprint);
 
     if (isNewMatch) {
+      pruneStaleLobbyEntries();
       const dbId = info.databaseGameId ?? lastDatabaseGameId;
       const nextId = makeSessionGameId(window.location.href, dbId);
       gameId = nextId;
@@ -456,6 +497,19 @@ window.addEventListener("message", (event: MessageEvent) => {
     return;
   }
 
+  // Once a match is completed, ignore trailing non-snapshot frames so sync status is never clobbered.
+  if (recording.metadata.status === "completed") {
+    return;
+  }
+
+  // Keep pre-snapshot lobby frames strictly in memory — never persist ghost "Recording" cards.
+  if (!recording.metadata.hasSnapshot) {
+    if (preSnapshotFrames.length < MAX_PRE_SNAPSHOT_FRAMES) {
+      preSnapshotFrames.push(entry);
+    }
+    return;
+  }
+
   // Track real gameplay progression for smart completion & auto-sync gating
   if (info.hasDiceRoll || info.hasBoardChange) {
     recording.metadata.gameplayEvents = (recording.metadata.gameplayEvents ?? 0) + 1;
@@ -468,36 +522,15 @@ window.addEventListener("message", (event: MessageEvent) => {
     gameId = info.databaseGameId;
   }
 
-  // Store frames generously: before snapshot keep up to MAX_PRE_SNAPSHOT_FRAMES for diagnostics;
-  // after snapshot store all non-noise WS frames up to MAX_MATCH_WS_FRAMES.
-  if (recording.metadata.hasSnapshot) {
-    if (recording.ws_frames.length < MAX_MATCH_WS_FRAMES) {
-      recording.ws_frames.push(entry);
-    }
-    if (info.isGameOver && (recording.metadata.gameplayEvents ?? 0) >= 3) {
-      recording.metadata.status = "completed";
-      maybeTriggerAutoSync();
-      return;
-    }
-    scheduleFlush();
+  if (recording.ws_frames.length < MAX_MATCH_WS_FRAMES) {
+    recording.ws_frames.push(entry);
+  }
+  if (info.isGameOver && (recording.metadata.gameplayEvents ?? 0) >= 3) {
+    recording.metadata.status = "completed";
+    maybeTriggerAutoSync();
     return;
   }
-
-  if (preSnapshotFrames.length < MAX_PRE_SNAPSHOT_FRAMES) {
-    preSnapshotFrames.push(entry);
-    recording.ws_frames.push(entry);
-    scheduleFlush();
-  } else if (info.isDiff || info.isMeta || info.hasPlayerUsers) {
-    if (recording.ws_frames.length < MAX_MATCH_WS_FRAMES) {
-      recording.ws_frames.push(entry);
-    }
-    if (info.isGameOver && (recording.metadata.gameplayEvents ?? 0) >= 3) {
-      recording.metadata.status = "completed";
-      maybeTriggerAutoSync();
-      return;
-    }
-    scheduleFlush();
-  }
+  scheduleFlush();
 });
 
 // Signal MAIN-world ws_hook.js immediately and retry briefly in case content.js ran first.
@@ -530,6 +563,9 @@ function extractTextWithImgAlt(node: Node): string {
 }
 
 function scanLogNode(el: Element): void {
+  if (!recording.metadata.hasSnapshot || recording.metadata.status === "completed") {
+    return;
+  }
   const dataIndex = el.getAttribute("data-index") ?? "";
   const text = extractTextWithImgAlt(el).replace(/\s+/g, " ").trim();
   if (!text || text.length > 500) return;

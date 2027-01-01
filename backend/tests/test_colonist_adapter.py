@@ -80,6 +80,20 @@ def test_colonist_live_msgpack_full_replay_and_analysis():
     assert "chat_message" in event_types
     assert "game_over" in event_types
 
+    setup_s = [ev for ev in trace.events if ev.type == "setup_settlement"]
+    setup_r = [ev for ev in trace.events if ev.type == "setup_road"]
+    assert [ev.turn for ev in setup_s] == [0, 1, 2, 3, 4, 5, 6, 7]
+    assert [ev.turn for ev in setup_r] == [0, 1, 2, 3, 4, 5, 6, 7]
+
+    first_roll = next(ev for ev in trace.events if ev.type == "roll_dice")
+    assert first_roll.turn == 8
+
+    # Every end_turn actor must match the roller of that turn (no phantom duplicate end_turn)
+    rollers_by_turn = {ev.turn: ev.actor for ev in trace.events if ev.type == "roll_dice"}
+    for ev in trace.events:
+        if ev.type == "end_turn" and ev.turn in rollers_by_turn:
+            assert ev.actor == rollers_by_turn[ev.turn]
+
     # Verify move_robber always receives victim backfill where steal follows
     rob_moves = [ev for ev in trace.events if ev.type == "move_robber"]
     assert len(rob_moves) >= 1
@@ -89,6 +103,14 @@ def test_colonist_live_msgpack_full_replay_and_analysis():
     assert report.match_meta.capture_warning is None
     assert report.summary.overall_grade != "—"
     assert len(report.placements) == 8
+    assert [p.turn for p in report.placements] == [0, 1, 2, 3, 4, 5, 6, 7]
+    for idx in range(8):
+        snap = report.timeline[idx]
+        assert snap.phase == "setup"
+        total_s = sum(p.settlements_count for p in snap.players_state.values())
+        total_r = sum(p.roads_count for p in snap.players_state.values())
+        assert total_s == idx + 1
+        assert total_r == idx + 1
     assert len(report.timeline) > 10
     assert report.luck_stats.total_rolls > 5
 
@@ -189,3 +211,39 @@ def test_build_live_board_and_maps_ignores_sea_tiles():
     assert "900" not in hex_map and "901" not in hex_map
     assert len(set(corner_map.values())) == 54
     assert len(set(edge_map.values())) == 72
+
+
+def test_colonist_live_final_setup_road_in_turn_state_transition_diff():
+    """Verify the 8th setup road arriving in the same diff as turnState=1 stays on turn 7."""
+    live = json.loads((FIXTURES_DIR / "sample_colonist_live_msgpack.json").read_text())
+    frames = json.loads(json.dumps(live["ws_frames"]))
+    # Find the final setup road frame (8th setup road, frame 18 in fixture) and merge turnState=1 into it
+    last_setup_road_idx = next(
+        i
+        for i in range(len(frames) - 1, -1, -1)
+        if frames[i]["payload"].get("data", {}).get("type") == 91
+        and "tileEdgeStates" in (frames[i]["payload"]["data"]["payload"]["diff"].get("mapState") or {})
+        and frames[i]["payload"]["data"]["payload"]["diff"].get("currentState", {}).get("turnState") == 0
+    )
+    diff = frames[last_setup_road_idx]["payload"]["data"]["payload"]["diff"]
+    diff["currentState"] = {"turnState": 1, "actionState": 0, "currentTurnPlayerColor": 1}
+
+    capture = {
+        "format": "colonist_raw",
+        "metadata": {"gameId": "setup-transition-test", "account": "Alex"},
+        "ws_frames": frames,
+        "dom_logs": [],
+    }
+    trace = detect_and_normalize(capture)
+    setup_s = [ev for ev in trace.events if ev.type == "setup_settlement"]
+    setup_r = [ev for ev in trace.events if ev.type == "setup_road"]
+    assert [ev.turn for ev in setup_s] == [0, 1, 2, 3, 4, 5, 6, 7]
+    assert [ev.turn for ev in setup_r] == [0, 1, 2, 3, 4, 5, 6, 7]
+    turn8_roads = [ev for ev in trace.events if ev.type == "build_road" and ev.turn == 8]
+    assert turn8_roads == []
+
+    report = analyze_match(trace)
+    turn7 = report.timeline[7]
+    assert turn7.phase == "setup"
+    assert sum(p.settlements_count for p in turn7.players_state.values()) == 8
+    assert sum(p.roads_count for p in turn7.players_state.values()) == 8

@@ -128,7 +128,11 @@ export const HexBoard: React.FC<HexBoardProps> = ({
             style={{ backgroundColor: PLAYER_HEX_COLORS[active_player] }}
           />
           <span>
-            Turn {turn} · {phase === "setup" ? "Opening Draft" : phase === "game_over" ? "Final Board" : `${activePlayerInfo?.name ?? active_player}'s Turn`}
+            {phase === "setup"
+              ? `Opening Draft · Pick #${turn + 1} (${activePlayerInfo?.name ?? active_player})`
+              : phase === "game_over"
+                ? `Turn ${turn} · Final Board`
+                : `Turn ${turn} · ${activePlayerInfo?.name ?? active_player}'s Turn`}
           </span>
           {roll_total !== null && (
             <span className={`roll-pill ${roll_total === 7 ? "seven" : ""}`}>
