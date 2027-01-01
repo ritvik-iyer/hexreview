@@ -2,6 +2,13 @@
 
 All notable changes to **HexReview** (formerly CatanReview; backend, web app, and passive Chrome MV3 extension) are documented here in reverse chronological order.
 
+## [Unreleased]
+
+### Changed
+- Rewrote the README, extension README, CONTRIBUTING, SECURITY, and issue/PR templates to be shorter and plainer, and to say clearly that this is a Catan review tool.
+- Fixed the issue templates, which were missing front matter and didn't show up as templates on GitHub.
+- Updated the web page and extension descriptions to mention Catan.
+
 ## [0.3.0] - 2027-01-01
 
 ### Added

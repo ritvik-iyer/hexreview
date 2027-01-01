@@ -1,13 +1,13 @@
-name: Feature Request
-description: Suggest an improvement (must stay strictly post-game and fair-play).
-labels: ["enhancement"]
+---
+name: Feature idea
+about: Suggest something that would make reviews more useful
+labels: enhancement
 ---
 
-### Problem or opportunity
-<!-- What part of post-game review could be clearer or more useful? -->
+**What's the problem or idea?**
 
-### Proposed idea
-<!-- Describe the smallest clean change that solves it. -->
 
-### Fair-play check
-- [ ] This stays strictly post-game (no live overlays, in-game hints, automation, or hidden-info leaks).
+**What would you like to see?**
+
+
+- [ ] This only matters after a game is over (no live hints, overlays, or automation).

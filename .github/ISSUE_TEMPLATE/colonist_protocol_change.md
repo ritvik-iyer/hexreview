@@ -1,17 +1,17 @@
-name: Colonist.io Protocol Change
-description: Report a broken capture, missing turns, or unknown frame/enum after a Colonist.io update.
-labels: ["protocol"]
+---
+name: Recording broke after a Colonist.io update
+about: Missing turns, games that won't sync, or anything else that looks like Colonist.io changed something
+labels: protocol
 ---
 
-### Symptoms
-<!-- e.g., missing setup placements, dev card decoded incorrectly, game ends early, or "no snapshot" banner -->
+**What's wrong?**
+<!-- e.g. setup placements missing, dev cards decoded wrong, game ends early -->
 
-### Extension diagnostics (from popup)
-<!-- Paste the Diagnostics line if shown (hook=..., sockets=..., ws=..., errors=...) -->
 
-### Minimal redacted frame example
-<!-- IMPORTANT: Replace usernames and userIds with placeholders (Alex, Maya, u-1, ...) and strip chat! -->
+**Diagnostics line from the extension popup** (if it shows one)
+
+
+**Smallest example frame you can share**
+<!-- Replace usernames/userIds with placeholders (Alex, Maya, u-1, ...) and remove chat. -->
 ```json
-{
-}
 ```

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "HexReview — Passive Match Recorder",
   "version": "0.3.0",
-  "description": "Unofficial, strictly read-only post-game match recorder for 4-player Colonist.io games. Zero in-game overlays, hints, or automation.",
+  "description": "Records your Catan games on Colonist.io so you can review them in HexReview after they end. Read-only, nothing shown in-game.",
   "permissions": ["storage", "unlimitedStorage", "activeTab"],
   "host_permissions": [
     "https://colonist.io/*",

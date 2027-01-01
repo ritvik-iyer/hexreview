@@ -1,25 +1,20 @@
-# HexReview — Passive Match Recorder (Chrome MV3)
+# HexReview extension
 
-An unofficial, strictly read-only Chrome extension that records completed 4-player games on Colonist.io locally for post-game review.
+This is the Chrome extension that records your Colonist.io games so HexReview can review them afterwards.
 
-> **Disclaimer:** HexReview is an independent, unofficial open-source project and is **not** affiliated with, endorsed by, or sponsored by Colonist.io or Catan GmbH / Asmodee.
+It listens to the game's incoming WebSocket messages and the visible game log, and saves them in Chrome's local storage (it keeps your last 20 games). When a game ends, it sends the recording to the HexReview backend running on your machine. It doesn't add anything to the Colonist.io page, never sends messages to the game, and won't sync a game that's still going.
 
-## Fair-Play Guarantee
+If a game gets cut off (you disconnect, or the tab crashes), a **Mark Finished** button shows up in the popup once you've left Colonist.io, so you can still sync it.
 
-- **Zero in-game UI:** Renders no overlays, counters, hints, or side panels on Colonist.io.
-- **Zero automation:** Never clicks, builds, trades, or wraps/touches `WebSocket.prototype.send`.
-- **Read-only capture:** Passively decodes incoming MessagePack WebSocket frames via a `MAIN`-world observer and reads visible game-log/chat DOM rows into `chrome.storage.local`.
-- **Strictly post-game:** The popup and background worker lock **Sync & Review** while a match is in progress (`recording`). Recordings unlock automatically once the match finishes (`game_over` or active game socket close), with a **Mark Finished** escape hatch shown only after you leave Colonist.io for disconnected or abandoned games.
+## Permissions
 
-## Least-Privilege Permissions
+- `storage` / `unlimitedStorage`: to hold recordings until they're synced.
+- `activeTab`: so the popup can check whether the current Colonist.io tab is being recorded.
+- Host access to `colonist.io` (to read the game) and `localhost:8000` / `127.0.0.1:8000` (to send games to your local backend). Nothing else.
 
-- `storage` & `unlimitedStorage` — buffer completed match captures locally in `chrome.storage.local` (capped at the 20 most recent games).
-- `activeTab` — inspect only the currently active tab when you open the popup to show live hook diagnostics and offer a quick refresh if the tab predates the extension.
-- Host access limited strictly to `colonist.io` (read-only capture) and `http://127.0.0.1:8000` / `http://localhost:8000` (local review backend). No `"tabs"` browsing-history permission.
+## Building
 
-## Build & Load Unpacked in Chrome
-
-Running `make install` from the repository root automatically builds `extension/dist/`. To rebuild manually:
+`make install` in the repo root builds it for you. To work on it directly:
 
 ```bash
 npm install
@@ -28,8 +23,6 @@ npm run typecheck
 npm run build
 ```
 
-1. Open `chrome://extensions` in Chrome.
-2. Toggle **Developer mode** on.
-3. Click **Load unpacked** and select `extension/dist/` (or extract a `hexreview-extension-vX.Y.Z.zip` release archive).
-4. Open the extension popup and optionally set your **Active Colonist Account** if you play across multiple accounts.
-5. Play a 4-player match on Colonist.io — finished matches auto-sync straight into your local HexReview sidebar (or click **Sync & Review** in the popup after the match ends).
+Then load `extension/dist/` as an unpacked extension in `chrome://extensions` (Developer mode needs to be on). If you're using a release zip instead, unzip it and load that folder.
+
+If you play on more than one Colonist account, set the active one in the popup so the review is from the right player's point of view.

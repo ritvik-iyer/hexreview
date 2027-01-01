@@ -1,51 +1,54 @@
-# Contributing to HexReview
+# Contributing
 
-Thank you for helping improve **HexReview**! Every contribution is welcome — whether it is fixing a WebSocket mapping when Colonist.io updates its protocol, tightening the 4-player evaluation math, or polishing the review UI.
+Thanks for taking a look. The most useful contributions right now are fixes for when Colonist.io changes its protocol, better evaluation math, and UI polish, but anything that makes post-game review more useful is welcome.
 
-## Strict Fair-Play Policy
+## One hard rule
 
-HexReview is **strictly a post-game review tool**. We will immediately close any pull request that:
-- Adds live overlays, HUD hints, counters, or recommendations onto `colonist.io` during gameplay.
-- Wraps or modifies `WebSocket.prototype.send`, delays/drops frames, clicks UI elements, or automates gameplay.
-- Surfaces hidden opponent information (cards, dev cards, unrevealed state) during an active match.
-- Bypasses the post-game lock in the extension popup or background service worker.
+HexReview is a post-game tool. Anything that helps someone while a game is in progress won't be merged. That means no overlays or hints on colonist.io, nothing that sends messages or clicks things in the game, nothing that shows hidden information (like opponents' cards) mid-game, and no workarounds for the extension's "game still in progress" lock.
 
-## Local Development Setup
+## Setup
 
-Prerequisites: **Python 3.11+**, **Node.js 22.6+**, and **Google Chrome** (for testing the extension).
+You'll need Python 3.11+, Node 22.6+, and Chrome.
 
 ```bash
 git clone https://github.com/ritvik-iyer/colonist-review.git
 cd colonist-review
-make install   # sets up backend/.venv, web/, extension/, and builds extension/dist/
-make start     # runs FastAPI (:8000) and Vite (:5173) together
+make install   # backend venv, web and extension deps, builds extension/dist/
+make start     # backend on :8000, web app on :5173
 ```
 
-To explore the UI without playing a match, click **Load Sample Match** on the welcome screen (loads the synthetic `fixtures/sample_4p_match.json` game).
+**Load Sample Match** on the welcome screen gives you a fake game (`fixtures/sample_4p_match.json`) to work with.
 
-## Before Opening a Pull Request
+## How it fits together
 
-Run the full check suite:
-
-```bash
-make test
+```text
+Colonist.io tab
+  → extension/         records the game (read-only), syncs it when the game ends
+  → backend/catan_review/
+       colonist_adapter.py   raw capture → MatchTrace
+       board.py, engine.py   4-player rules simulator
+       beliefs.py            what each player could know about the others' hands
+       evaluator.py          rollouts, win probability, placement grades
+       social.py             trades and robber decisions
+       coach.py              LLM coach, with an engine-only fallback
+       storage.py            SQLite (data/catan_review.db)
+  → web/               React + Vite review app
 ```
 
-That verifies:
-1. **Lockstep versions** (`python3 scripts/check_versions.py`)
-2. **Backend tests** (`pytest -v backend/tests/`)
-3. **Extension tests, typecheck & build** (`npm --prefix extension test && run typecheck && run build`)
-4. **Web lint & build** (`npm --prefix web run lint && run build`)
+The Python package and database are still named `catan_review` from before the rename. That's on purpose, so existing installs keep working.
 
-Please keep `web` lint at **0 errors and 0 warnings**, and if your PR bumps the release version, update all 7 files checked by `scripts/check_versions.py` together and add a matching section to `CHANGELOG.md`.
+## Before you open a PR
 
-## Reporting Colonist.io Protocol Changes & Privacy
+Run `make test`. It checks that the version numbers agree, runs the backend tests, runs the extension tests, typecheck and build, and lints and builds the web app. Web lint should stay at zero warnings.
 
-When reporting a bug or WebSocket schema change:
-- **Never attach unredacted match logs** containing real opponent usernames, private chat messages, or personal account info.
-- Replace player names with synthetic placeholders (e.g. `Alex`, `Maya`, `Sam`, `Jordan`) and trim captures to the minimal frames needed to reproduce the issue.
-- Use the **Colonist.io Protocol Change** issue template when frame IDs or enum values shift.
+Other handy targets: `make lint`, `make reset-db` (deletes your local database), `make fresh-install`, and `make package-extension` (zips the extension for a release).
+
+If you're cutting a release, bump the version in all 7 places `scripts/check_versions.py` looks at and add an entry to `CHANGELOG.md`.
+
+## Sharing game logs
+
+Please don't post raw recordings in issues. They include other players' usernames and chat. Swap names for placeholders (Alex, Maya, Sam, Jordan works) and cut it down to the frames that show the problem.
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the repository's [MIT License](LICENSE).
+Contributions are released under the [MIT License](LICENSE), same as the rest of the project.

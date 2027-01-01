@@ -1,23 +1,22 @@
-name: Bug Report
-description: Report a crash, wrong calculation, or UI issue in HexReview.
-labels: ["bug"]
+---
+name: Bug report
+about: Something broke, crashed, or looks wrong
+labels: bug
 ---
 
-### What happened?
-<!-- Describe the bug clearly. -->
+**What happened?**
 
-### Steps to reproduce
-1.
-2.
-3.
 
-### Expected behavior
-<!-- What did you expect to happen instead? -->
+**Steps to reproduce**
 
-### Environment
-- HexReview version (from `chrome://extensions` or `python3 scripts/check_versions.py`):
-- OS & Python / Node versions:
-- LLM provider / model (if coach-related, e.g. `ollama / gemma4:26b`, `none`):
 
-### Logs or screenshots
-<!-- IMPORTANT: redact real opponent usernames, private chat, or API keys before posting! -->
+**What did you expect instead?**
+
+
+**Setup**
+- HexReview version (`python3 scripts/check_versions.py`):
+- OS:
+- LLM provider and model, if it's a coach issue (e.g. `ollama / gemma4:26b`):
+
+**Screenshots or logs**
+<!-- Please remove other players' usernames, chat, and any API keys first. -->
