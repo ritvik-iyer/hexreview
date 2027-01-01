@@ -52,6 +52,7 @@ const liveText = document.getElementById("live-tab-text") as HTMLSpanElement;
 const refreshTabBtn = document.getElementById("refresh-tab-btn") as HTMLButtonElement;
 
 let activeTabId: number | null = null;
+let activeTabOnColonist = false;
 
 function setStatus(msg: string): void {
   statusEl.textContent = msg;
@@ -65,6 +66,7 @@ function setLiveBanner(kind: "idle" | "ok" | "warn", text: string, showRefresh: 
 
 function checkActiveTabStatus(): void {
   if (!chrome.tabs?.query) {
+    activeTabOnColonist = false;
     setLiveBanner("idle", "Open colonist.io to record matches automatically.", false);
     return;
   }
@@ -73,8 +75,10 @@ function checkActiveTabStatus(): void {
     const url = tab?.url ?? "";
     const tabId = tab?.id ?? null;
     activeTabId = tabId;
+    activeTabOnColonist = Boolean(tabId && url.includes("colonist.io"));
+    renderMatches();
 
-    if (!tabId || !url.includes("colonist.io")) {
+    if (!activeTabOnColonist || !tabId) {
       setLiveBanner("idle", "Open colonist.io to record matches automatically.", false);
       return;
     }
@@ -122,16 +126,6 @@ refreshTabBtn.addEventListener("click", () => {
   }
 });
 
-function downloadJson(filename: string, data: unknown): void {
-  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
-}
-
 chrome.storage.local.get(["activeAccount", "autoSync"], (res) => {
   if (typeof res.activeAccount === "string") {
     accountInput.value = res.activeAccount;
@@ -153,7 +147,7 @@ autoSyncToggle.addEventListener("change", () => {
     setStatus(
       enabled
         ? "Auto-sync enabled: finished games upload automatically."
-        : "Auto-sync paused: use Review Locally to send matches."
+        : "Auto-sync paused: use Sync & Review after a match ends."
     );
   });
 });
@@ -177,7 +171,7 @@ function uploadAndOpen(key: string, value: StoredMatchRecord): void {
     setStatus("Syncing match to local review app...");
     chrome.runtime.sendMessage({ type: "UPLOAD_AND_REVIEW", key }, (resp) => {
       if (resp?.ok) {
-        setStatus("Synced and opened in CatanReview!");
+        setStatus("Synced and opened in HexReview!");
         renderMatches();
       } else {
         setStatus(resp?.error ?? "Upload failed.");
@@ -257,49 +251,56 @@ function renderMatches(): void {
       const actions = document.createElement("div");
       actions.className = "match-actions";
 
+      const isRecording = meta?.status === "recording";
       const isSynced = Boolean(meta?.syncStatus === "synced" && meta.syncedMatchId);
       const primaryBtn = document.createElement("button");
       primaryBtn.type = "button";
       primaryBtn.className = "primary";
-      primaryBtn.textContent = isSynced ? "Open Review" : "Review Locally";
-      primaryBtn.addEventListener("click", () => {
-        if (isSynced && meta?.syncedMatchId) {
-          chrome.runtime.sendMessage(
-            { type: "OPEN_SYNCED_REVIEW", matchId: meta.syncedMatchId },
-            () => setStatus("Opened review!")
-          );
-        } else {
-          uploadAndOpen(key, value);
+
+      if (isRecording) {
+        primaryBtn.textContent = "Match in progress";
+        primaryBtn.disabled = true;
+        primaryBtn.title = "Strictly post-game only — available once the match finishes";
+        actions.append(primaryBtn);
+
+        // Allow closing out an abandoned/disconnected capture only after leaving colonist.io.
+        if (!activeTabOnColonist && value.metadata) {
+          const finishBtn = document.createElement("button");
+          finishBtn.type = "button";
+          finishBtn.className = "secondary";
+          finishBtn.textContent = "Mark Finished";
+          finishBtn.title = "Use if this match ended without auto-completing";
+          finishBtn.addEventListener("click", () => {
+            value.metadata!.status = "completed";
+            chrome.storage.local.set({ [key]: value }, () => {
+              chrome.runtime.sendMessage({ type: "REFRESH_BADGE" });
+              setStatus("Marked match finished. Ready to sync.");
+              renderMatches();
+            });
+          });
+          actions.append(finishBtn);
         }
-      });
+      } else {
+        primaryBtn.textContent = isSynced ? "Open Review" : "Sync & Review";
+        primaryBtn.addEventListener("click", () => {
+          if (isSynced && meta?.syncedMatchId) {
+            chrome.runtime.sendMessage(
+              { type: "OPEN_SYNCED_REVIEW", matchId: meta.syncedMatchId },
+              () => setStatus("Opened review!")
+            );
+          } else {
+            uploadAndOpen(key, value);
+          }
+        });
 
-      const resyncBtn = document.createElement("button");
-      resyncBtn.type = "button";
-      resyncBtn.className = "secondary";
-      resyncBtn.textContent = "Re-sync";
-      resyncBtn.addEventListener("click", () => uploadAndOpen(key, value));
+        const resyncBtn = document.createElement("button");
+        resyncBtn.type = "button";
+        resyncBtn.className = "secondary";
+        resyncBtn.textContent = "Re-sync";
+        resyncBtn.addEventListener("click", () => uploadAndOpen(key, value));
 
-      const exportBtn = document.createElement("button");
-      exportBtn.type = "button";
-      exportBtn.className = "secondary";
-      exportBtn.textContent = "JSON";
-      exportBtn.addEventListener("click", () => {
-        const activeAcct = accountInput.value.trim();
-        const payload = activeAcct
-          ? {
-              ...value,
-              metadata: {
-                ...value.metadata,
-                account: value.metadata?.account || activeAcct,
-                youPlayerName: value.metadata?.youPlayerName || activeAcct,
-              },
-            }
-          : value;
-        downloadJson(`colonist-match-${meta?.gameId ?? "export"}.json`, payload);
-        setStatus("Exported JSON file.");
-      });
-
-      actions.append(primaryBtn, ...(isSynced ? [resyncBtn] : []), exportBtn);
+        actions.append(primaryBtn, ...(isSynced ? [resyncBtn] : []));
+      }
       card.appendChild(actions);
       listEl.appendChild(card);
     }
@@ -318,4 +319,6 @@ clearBtn.addEventListener("click", () => {
 });
 
 checkActiveTabStatus();
-renderMatches();
+if (!chrome.tabs?.query) {
+  renderMatches();
+}

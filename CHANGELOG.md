@@ -1,6 +1,28 @@
 # Changelog
 
-All notable changes to **CatanReview** (backend, web app, and passive Chrome MV3 extension) are documented here in reverse chronological order.
+All notable changes to **HexReview** (formerly CatanReview; backend, web app, and passive Chrome MV3 extension) are documented here in reverse chronological order.
+
+## [0.3.0] - 2027-01-01
+
+### Added
+- **Brand & trademark cleanup (`HexReview`):** Renamed all user-facing branding (UI, API title, extension name, LICENSE, docs) to **HexReview** with clear unofficial / non-affiliation disclaimers. Internal module (`backend/catan_review/`), SQLite file (`data/catan_review.db`), and browser storage keys remain unchanged for seamless upgrades.
+- **Branded extension icons:** Added supersampled 16×16, 48×48, and 128×128 hex PNG icons in `extension/icons/` wired into `manifest.json` and `extension/build.mjs`.
+- **Opt-in demo match (`POST /api/matches/demo`):** Empty welcome screen now offers a one-click **Load Sample Match** button loading the bundled synthetic fixture (`fixtures/sample_4p_match.json`) while keeping fresh databases strictly empty.
+- **Public-repo CI, scripts & community docs:** Added `.github/workflows/ci.yml` (version lockstep, Python 3.11/3.12 pytest, extension tests/typecheck/build, web `oxlint --deny-warnings` + build), `.github/dependabot.yml`, `scripts/check_versions.py`, `make lint`, `make check-versions`, `make package-extension`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, issue templates (including Colonist protocol changes), PR template, and Retina screenshots in `docs/screenshots/`.
+
+### Security & Fair-Play
+- **Fixed Gemini API key leakage in errors:** Moved Gemini auth from `?key=` query parameters to the `x-goog-api-key` HTTP header in both streaming and non-streaming calls, and added `_sanitize_error_text()` to scrub secrets and query keys from logs and `fallback_reason` banners.
+- **Least-privilege extension permissions:** Replaced Chrome's broad `"tabs"` permission with `"activeTab"` so Chrome no longer displays a *"Read your browsing history"* warning.
+- **Enforced post-game lock in code:** Disabled syncing while `status === "recording"` in both the popup (`Match in progress`) and background worker (with a **Mark Finished** escape hatch only after leaving `colonist.io` for abandoned/disconnected matches).
+- **Prompt-injection boundary for table chat:** Wrapped player chat messages in `<table_chat>` tags and instructed the LLM coach and table-talk analyzer to treat them strictly as untrusted dialogue data.
+- **API hardening:** Disabled unnecessary `allow_credentials` on CORS, added optional `HEXREVIEW_CORS_ORIGINS` env support, and enforced a 20 MB body cap (`HTTP 413`) on `POST /api/matches/import`.
+- **Scrubbed personal test identifiers from git history:** Replaced real test account/game ID strings with synthetic placeholders across commit history before public release.
+
+### Changed
+- **Simplified recording-first workflow:** Removed manual JSON export (`downloadJson` / `JSON` button) from the extension popup and removed the **Import Match JSON** modal from the web app, focusing the UX on passive auto-sync and **Load Sample Match**.
+- **Clean lint & portable installs:** Fixed all 4 `oxlint` warnings in `CoachChat.tsx` (now `0 errors, 0 warnings`), dropped the hardcoded `--python 3.12` pin in `make install`, auto-built `extension/dist/` during `make install`, declared `engines.node >= 22.6.0`, updated `.env.example` (`LLM_THINK=auto`, cloud examples, `HEXREVIEW_CORS_ORIGINS`), and hardened `.gitignore`.
+- **Rewrote `README.md` & `extension/README.md`:** Fixed stale Node/auto-seed/Ollama claims, added screenshots, quickstart, honest caveats, keyboard shortcuts, and distribution instructions.
+- **Lockstep versioning:** Bumped all 7 version declarations (`pyproject.toml`, `__init__.py`, `api.py`, `web/package.json`, `extension/package.json`, `extension/manifest.json`, `HOOK_VERSION`) to `0.3.0`.
 
 ## [0.2.7] - 2027-01-01
 

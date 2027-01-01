@@ -1,9 +1,12 @@
 {
-  "name": "catan-review-extension",
-  "version": "0.2.7",
-  "description": "Strictly passive, post-game-only Colonist.io match recorder (Chrome MV3)",
+  "name": "hexreview-extension",
+  "version": "0.3.0",
+  "description": "Unofficial, strictly passive post-game match recorder for Colonist.io (Chrome MV3)",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22.6.0"
+  },
   "scripts": {
     "build": "node build.mjs",
     "typecheck": "tsc --noEmit",

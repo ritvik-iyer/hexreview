@@ -151,3 +151,34 @@ def test_api_end_to_end_flow(tmp_path: Path, monkeypatch):
 
         dl_live = client.delete("/api/matches/test-api-live-100")
         assert dl_live.status_code == 200
+
+
+def test_api_demo_endpoint_and_import_size_limit(tmp_path: Path, monkeypatch):
+    test_store = MatchStorage(data_dir=str(tmp_path / "demo_api.db"))
+    monkeypatch.setattr(api_module, "storage", test_store)
+    monkeypatch.setenv("LLM_PROVIDER", "none")
+    monkeypatch.setattr(api_module, "coach_service", CoachService())
+
+    with TestClient(api_module.app) as client:
+        assert client.get("/api/matches").json() == []
+
+        demo = client.post("/api/matches/demo")
+        assert demo.status_code == 200
+        demo_data = demo.json()
+        assert demo_data["match_meta"]["match_id"] == "sample-4p-001"
+        assert len(client.get("/api/matches").json()) == 1
+
+        # Reject oversized payloads with 413
+        monkeypatch.setattr(api_module, "MAX_IMPORT_BYTES", 512)
+        huge = {"pad": "x" * 1024}
+        resp = client.post("/api/matches/import", json=huge)
+        assert resp.status_code == 413
+
+        # Reject malformed JSON with 400
+        bad = client.post(
+            "/api/matches/import",
+            content=b"{not-json",
+            headers={"Content-Type": "application/json"},
+        )
+        assert bad.status_code == 400
+

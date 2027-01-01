@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { type CoachHistoryItem, askCoachStream } from "../api";
 import type { HighlightTarget } from "../types";
 import type { BoardLookup } from "../utils/boardRefs";
@@ -19,9 +19,8 @@ interface CoachMessage {
   status?: string;
 }
 
-export interface CoachQuestionRequest {
-  id: number;
-  text: string;
+export interface CoachChatHandle {
+  ask: (question: string) => void;
 }
 
 interface CoachChatProps {
@@ -37,8 +36,6 @@ interface CoachChatProps {
   pinnedTarget?: HighlightTarget | null;
   onStreamingChange?: (streaming: boolean) => void;
   onJumpToTurn?: (turn: number) => void;
-  /** Question pushed from elsewhere in the app (e.g. Turn Review "Ask coach"). Sent once per id. */
-  pendingQuestion?: CoachQuestionRequest | null;
 }
 
 function storageKeyFor(matchId: string): string {
@@ -209,7 +206,7 @@ const MessageView = React.memo(function MessageView({
   );
 });
 
-export const CoachChat: React.FC<CoachChatProps> = ({
+export const CoachChat = forwardRef<CoachChatHandle, CoachChatProps>(function CoachChat({
   matchId,
   currentTurn,
   coachMode,
@@ -222,10 +219,9 @@ export const CoachChat: React.FC<CoachChatProps> = ({
   pinnedTarget,
   onStreamingChange,
   onJumpToTurn,
-  pendingQuestion,
-}) => {
+}, ref) {
   const [messages, setMessages] = useState<CoachMessage[]>(() => loadStoredMessages(matchId));
-  const [starters, setStarters] = useState<string[]>(defaultStarters);
+  const [followups, setFollowups] = useState<string[] | null>(null);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -238,7 +234,6 @@ export const CoachChat: React.FC<CoachChatProps> = ({
   const isNearBottomRef = useRef(true);
   const activeMatchRef = useRef(matchId);
   const activeRequestIdRef = useRef(0);
-  const lastPendingIdRef = useRef<number | null>(null);
   const idCounterRef = useRef(
     Math.max(1, ...loadStoredMessages(matchId).map((m) => (m.id ?? 0) + 1))
   );
@@ -251,7 +246,6 @@ export const CoachChat: React.FC<CoachChatProps> = ({
   // Live elapsed timer while streaming/thinking (1s granularity is enough for a seconds counter)
   useEffect(() => {
     if (!loading) return;
-    setNowMs(Date.now());
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [loading]);
@@ -273,7 +267,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
     const restored = loadStoredMessages(matchId);
     idCounterRef.current = Math.max(1, ...restored.map((m) => (m.id ?? 0) + 1));
     setMessages(restored);
-    setStarters(defaultStarters);
+    setFollowups(null);
     setInput("");
     setLoading(false);
     setError(null);
@@ -287,12 +281,6 @@ export const CoachChat: React.FC<CoachChatProps> = ({
       abortRef.current = null;
     };
   }, []);
-
-  useEffect(() => {
-    if (messages.length === 0) {
-      setStarters(defaultStarters);
-    }
-  }, [defaultStarters, messages.length]);
 
   // Auto-grow composer textarea cleanly
   useEffect(() => {
@@ -344,7 +332,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
     setError(null);
     setInput("");
     setMessages([]);
-    setStarters(defaultStarters);
+    setFollowups(null);
     try {
       window.sessionStorage.removeItem(storageKeyFor(matchId));
     } catch {
@@ -477,7 +465,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
               })
             );
             if (resp.suggested_questions?.length) {
-              setStarters(resp.suggested_questions);
+              setFollowups(resp.suggested_questions);
             }
           },
         },
@@ -509,21 +497,18 @@ export const CoachChat: React.FC<CoachChatProps> = ({
     }
   };
 
-  // Keep a ref to the latest submit so the pending-question effect doesn't re-fire on every render
-  const submitRef = useRef(submitQuestion);
-  submitRef.current = submitQuestion;
+  const displayedStarters = messages.length === 0 ? defaultStarters : (followups ?? defaultStarters);
 
-  useEffect(() => {
-    if (!pendingQuestion || lastPendingIdRef.current === pendingQuestion.id) return;
-    lastPendingIdRef.current = pendingQuestion.id;
-    if (loading) {
-      // Don't interrupt an in-flight answer; stage the question in the composer instead
-      setInput(pendingQuestion.text);
-      textareaRef.current?.focus();
-      return;
-    }
-    void submitRef.current(pendingQuestion.text);
-  }, [pendingQuestion, loading]);
+  useImperativeHandle(ref, () => ({
+    ask: (question: string) => {
+      if (loading) {
+        setInput(question);
+        textareaRef.current?.focus();
+      } else {
+        void submitQuestion(question);
+      }
+    },
+  }));
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -575,7 +560,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
               Grounded in this board&apos;s exact hexes, vertices, ports, dice luck, and simulator data. Hover any <code className="md-code">V#</code>, <code className="md-code">E#</code>, or <code className="md-code">H#</code> reference in replies to highlight it on the board.
             </p>
             <div className="starter-questions">
-              {starters.slice(0, 3).map((q, i) => (
+              {displayedStarters.slice(0, 3).map((q, i) => (
                 <button
                   key={`${i}-${q}`}
                   id={`coach-starter-${i}`}
@@ -608,9 +593,9 @@ export const CoachChat: React.FC<CoachChatProps> = ({
               />
             ))}
 
-            {!loading && starters.length > 0 && (
+            {!loading && displayedStarters.length > 0 && (
               <div className="coach-followups">
-                {starters.slice(0, 2).map((q, i) => (
+                {displayedStarters.slice(0, 2).map((q, i) => (
                   <button
                     key={`fu-${i}-${q}`}
                     type="button"
@@ -678,4 +663,4 @@ export const CoachChat: React.FC<CoachChatProps> = ({
       </div>
     </div>
   );
-};
+});

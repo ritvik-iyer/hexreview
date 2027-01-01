@@ -16,7 +16,6 @@ interface MatchSidebarProps {
   onSearchChange: (q: string) => void;
   onSelectMatch: (matchId: string) => void;
   onDeleteMatch: (matchId: string, title: string) => void;
-  onOpenImport: () => void;
 }
 
 function formatShortDate(iso: string): string {
@@ -39,7 +38,6 @@ const MatchSidebarImpl: React.FC<MatchSidebarProps> = ({
   onSearchChange,
   onSelectMatch,
   onDeleteMatch,
-  onOpenImport,
 }) => {
   const activeAccountStats = selectedAccount
     ? accounts.find((a) => a.account.toLowerCase() === selectedAccount.toLowerCase())
@@ -77,16 +75,6 @@ const MatchSidebarImpl: React.FC<MatchSidebarProps> = ({
             <div className="rail-count" title={`${totalCount} stored matches`}>
               {totalCount}
             </div>
-            <button
-              id="rail-import-btn"
-              type="button"
-              className="rail-btn"
-              onClick={onOpenImport}
-              title="Import Match JSON"
-              aria-label="Import Match JSON"
-            >
-              +
-            </button>
           </div>
         ) : (
           <div className="sidebar-inner">

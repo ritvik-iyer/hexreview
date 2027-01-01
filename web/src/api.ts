@@ -60,15 +60,11 @@ export async function getReview(matchId: string, reanalyze = false): Promise<Rev
   return r.json();
 }
 
-export async function importMatch(payload: unknown): Promise<ReviewReport> {
-  const r = await fetch(`${API_BASE}/api/matches/import`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
+export async function loadDemoMatch(): Promise<ReviewReport> {
+  const r = await fetch(`${API_BASE}/api/matches/demo`, { method: "POST" });
   if (!r.ok) {
     const err = await r.json().catch(() => ({ detail: `HTTP ${r.status}` }));
-    throw new Error(err.detail ?? `Import failed (${r.status})`);
+    throw new Error(err.detail ?? `Failed to load sample match (${r.status})`);
   }
   return r.json();
 }

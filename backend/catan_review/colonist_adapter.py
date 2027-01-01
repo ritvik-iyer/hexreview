@@ -463,7 +463,7 @@ def _build_live_players(
 
     if len(active_color_ids) > 4:
         raise ValueError(
-            f"CatanReview supports 4-player base Catan matches (found {len(active_color_ids)} players)."
+            f"HexReview supports 4-player base matches (found {len(active_color_ids)} players)."
         )
 
     # First pass: natural assignments (avoid colliding color 4=green and 9=white)

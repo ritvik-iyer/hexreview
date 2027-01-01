@@ -574,118 +574,134 @@ export const HexBoard: React.FC<HexBoardProps> = ({
             })}
 
           {/* 11. Engine Recommendation Candidate Overlays (green #15803D) */}
-          {overlayTargets.map((hl, idx) => {
-            if (hl.kind === "vertex" && hl.vertex_id != null) {
-              const v = lookup.vertexMap.get(hl.vertex_id);
-              if (!v) return null;
-              return (
-                <g key={`ov-v-${idx}`} pointerEvents="none">
-                  <circle
-                    cx={v.x}
-                    cy={v.y}
-                    r={16}
-                    fill="rgba(21, 128, 61, 0.2)"
-                    stroke="#15803D"
-                    strokeWidth={3}
-                    className="candidate-pulse"
-                  />
-                  <circle cx={v.x} cy={v.y} r={5} fill="#15803D" stroke="#FFFFFF" strokeWidth={1.5} />
-                  {overlayDeltaLabel && (
-                    <g transform={`translate(${v.x}, ${v.y - 24})`}>
-                      <rect x={-28} y={-9} width={56} height={18} rx={9} fill="#15803D" />
-                      <text
-                        textAnchor="middle"
-                        dominantBaseline="central"
-                        fill="#FFFFFF"
-                        fontSize={9.5}
-                        fontWeight={700}
-                        fontFamily="JetBrains Mono, monospace"
-                      >
-                        {overlayDeltaLabel}
-                      </text>
-                    </g>
-                  )}
-                </g>
-              );
+          {(() => {
+            if (overlayTargets.length === 0) return null;
+
+            const hexTargets = overlayTargets.filter((t) => t.kind === "hex" && t.hex_id != null);
+            const edgeTargets = overlayTargets.filter((t) => t.kind === "edge" && t.edge_id != null);
+            const vertexTargets = overlayTargets.filter((t) => t.kind === "vertex" && t.vertex_id != null);
+
+            let labelPos: { x: number; y: number } | null = null;
+            if (overlayDeltaLabel) {
+              const firstV = vertexTargets[0];
+              const firstH = hexTargets[0];
+              const firstE = edgeTargets[0];
+              if (firstV && firstV.vertex_id != null) {
+                const v = lookup.vertexMap.get(firstV.vertex_id);
+                if (v) {
+                  // Offset below if an attached preview road points upward so neither covers the other.
+                  const hasEdgeAbove = edgeTargets.some((et) => {
+                    if (et.edge_id == null) return false;
+                    const e = lookup.edgeMap.get(et.edge_id);
+                    if (!e) return false;
+                    if (e.v1 === v.id) return e.y2 < v.y - 4;
+                    if (e.v2 === v.id) return e.y1 < v.y - 4;
+                    return false;
+                  });
+                  labelPos = { x: v.x, y: hasEdgeAbove ? v.y + 24 : v.y - 24 };
+                }
+              } else if (firstH && firstH.hex_id != null) {
+                const h = lookup.hexMap.get(firstH.hex_id);
+                if (h) labelPos = { x: h.center.x, y: h.center.y - 28 };
+              } else if (firstE && firstE.edge_id != null) {
+                const e = lookup.edgeMap.get(firstE.edge_id);
+                if (e) labelPos = { x: (e.x1 + e.x2) / 2, y: (e.y1 + e.y2) / 2 - 14 };
+              }
             }
-            if (hl.kind === "edge" && hl.edge_id != null) {
-              const e = lookup.edgeMap.get(hl.edge_id);
-              if (!e) return null;
-              const mx = (e.x1 + e.x2) / 2;
-              const my = (e.y1 + e.y2) / 2;
-              return (
-                <g key={`ov-e-${idx}`} pointerEvents="none">
-                  <line
-                    x1={e.x1}
-                    y1={e.y1}
-                    x2={e.x2}
-                    y2={e.y2}
-                    stroke="#15803D"
-                    strokeWidth={11}
-                    strokeLinecap="round"
-                    opacity={0.35}
-                  />
-                  <line
-                    x1={e.x1}
-                    y1={e.y1}
-                    x2={e.x2}
-                    y2={e.y2}
-                    stroke="#15803D"
-                    strokeWidth={5}
-                    strokeLinecap="round"
-                    strokeDasharray="6 4"
-                  />
-                  {overlayDeltaLabel && idx === 0 && (
-                    <g transform={`translate(${mx}, ${my - 14})`}>
-                      <rect x={-28} y={-9} width={56} height={18} rx={9} fill="#15803D" />
-                      <text
-                        textAnchor="middle"
-                        dominantBaseline="central"
-                        fill="#FFFFFF"
-                        fontSize={9.5}
-                        fontWeight={700}
-                        fontFamily="JetBrains Mono, monospace"
-                      >
-                        {overlayDeltaLabel}
-                      </text>
+
+            return (
+              <g pointerEvents="none">
+                {/* Pass 1: hexes -> edges -> vertices */}
+                {hexTargets.map((hl, idx) => {
+                  const h = lookup.hexMap.get(hl.hex_id!);
+                  if (!h) return null;
+                  const pts = h.corners.map((c) => `${c.x},${c.y}`).join(" ");
+                  return (
+                    <polygon
+                      key={`ov-h-${idx}`}
+                      points={pts}
+                      fill="rgba(21, 128, 61, 0.16)"
+                      stroke="#15803D"
+                      strokeWidth={4}
+                      className="candidate-pulse"
+                    />
+                  );
+                })}
+                {edgeTargets.map((hl, idx) => {
+                  const e = lookup.edgeMap.get(hl.edge_id!);
+                  if (!e) return null;
+                  return (
+                    <g key={`ov-e-${idx}`}>
+                      <line
+                        x1={e.x1}
+                        y1={e.y1}
+                        x2={e.x2}
+                        y2={e.y2}
+                        stroke="#15803D"
+                        strokeWidth={11}
+                        strokeLinecap="round"
+                        opacity={0.35}
+                      />
+                      <line
+                        x1={e.x1}
+                        y1={e.y1}
+                        x2={e.x2}
+                        y2={e.y2}
+                        stroke="#15803D"
+                        strokeWidth={5}
+                        strokeLinecap="round"
+                        strokeDasharray="6 4"
+                      />
                     </g>
-                  )}
-                </g>
-              );
-            }
-            if (hl.kind === "hex" && hl.hex_id != null) {
-              const h = lookup.hexMap.get(hl.hex_id);
-              if (!h) return null;
-              const pts = h.corners.map((c) => `${c.x},${c.y}`).join(" ");
-              return (
-                <g key={`ov-h-${idx}`} pointerEvents="none">
-                  <polygon
-                    points={pts}
-                    fill="rgba(21, 128, 61, 0.16)"
-                    stroke="#15803D"
-                    strokeWidth={4}
-                    className="candidate-pulse"
-                  />
-                  {overlayDeltaLabel && (
-                    <g transform={`translate(${h.center.x}, ${h.center.y - 28})`}>
-                      <rect x={-28} y={-9} width={56} height={18} rx={9} fill="#15803D" />
-                      <text
-                        textAnchor="middle"
-                        dominantBaseline="central"
-                        fill="#FFFFFF"
-                        fontSize={9.5}
-                        fontWeight={700}
-                        fontFamily="JetBrains Mono, monospace"
-                      >
-                        {overlayDeltaLabel}
-                      </text>
+                  );
+                })}
+                {vertexTargets.map((hl, idx) => {
+                  const v = lookup.vertexMap.get(hl.vertex_id!);
+                  if (!v) return null;
+                  return (
+                    <g key={`ov-v-${idx}`}>
+                      <circle
+                        cx={v.x}
+                        cy={v.y}
+                        r={16}
+                        fill="rgba(21, 128, 61, 0.2)"
+                        stroke="#15803D"
+                        strokeWidth={3}
+                        className="candidate-pulse"
+                      />
+                      <circle cx={v.x} cy={v.y} r={5} fill="#15803D" stroke="#FFFFFF" strokeWidth={1.5} />
                     </g>
-                  )}
-                </g>
-              );
-            }
-            return null;
-          })}
+                  );
+                })}
+
+                {/* Pass 2: delta label pill always on top */}
+                {overlayDeltaLabel && labelPos && (
+                  <g transform={`translate(${labelPos.x}, ${labelPos.y})`}>
+                    <rect
+                      x={-28}
+                      y={-9}
+                      width={56}
+                      height={18}
+                      rx={9}
+                      fill="#15803D"
+                      stroke="#FFFFFF"
+                      strokeWidth={1.2}
+                    />
+                    <text
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      fill="#FFFFFF"
+                      fontSize={9.5}
+                      fontWeight={700}
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      {overlayDeltaLabel}
+                    </text>
+                  </g>
+                )}
+              </g>
+            );
+          })()}
 
           {/* 12. Active Inspection Spotlight (cobalt #2563EB, distinct from green engine previews) */}
           {activeInspect && activeInspect.kind === "vertex" && activeInspect.vertex_id != null && (() => {

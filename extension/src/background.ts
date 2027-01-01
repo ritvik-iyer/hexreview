@@ -1,5 +1,5 @@
 /**
- * MV3 background service worker for CatanReview Passive Match Recorder.
+ * MV3 background service worker for HexReview Passive Match Recorder.
  * Updates toolbar badge and syncs finished matches to the local review backend.
  */
 const API_BASE = "http://127.0.0.1:8000";
@@ -21,6 +21,9 @@ async function uploadMatchToBackend(
   const payload = res[key];
   if (!payload) {
     return { ok: false, error: "Recorded match not found in local storage." };
+  }
+  if (payload.metadata?.status === "recording") {
+    return { ok: false, error: "Strictly post-game only: wait until the match finishes." };
   }
   try {
     const resp = await fetch(`${API_BASE}/api/matches/import`, {

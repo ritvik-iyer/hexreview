@@ -1,13 +1,15 @@
-"""FastAPI server for CatanReview local post-game match review."""
+"""FastAPI server for HexReview local post-game match review."""
 
 from __future__ import annotations
 
 import json
+import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
@@ -26,6 +28,9 @@ from .storage import MatchStorage
 
 load_dotenv()
 
+MAX_IMPORT_BYTES = 20 * 1024 * 1024  # 20 MB
+DEMO_FIXTURE_PATH = Path(__file__).resolve().parents[2] / "fixtures" / "sample_4p_match.json"
+
 coach_service = CoachService()
 storage = MatchStorage()
 
@@ -36,16 +41,21 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="CatanReview API",
-    version="0.2.7",
-    description="Local-first Colonist.io 4-player base Catan post-game match review API",
+    title="HexReview API",
+    version="0.3.0",
+    description="Unofficial local-first post-game match review API for 4-player hex strategy games on Colonist.io",
     lifespan=lifespan,
 )
 
+_extra_origins = [
+    o.strip() for o in os.getenv("HEXREVIEW_CORS_ORIGINS", "").split(",") if o.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
+    allow_origins=_extra_origins,
     allow_origin_regex=r"^(http://(localhost|127\.0\.0\.1)(:\d+)?|chrome-extension://.*)$",
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -77,8 +87,50 @@ def list_matches(
     return storage.list_matches(account=account, search=search)
 
 
+@app.post("/api/matches/demo", response_model=ReviewReport)
+async def load_demo_match() -> ReviewReport:
+    """Opt-in endpoint to analyze and save the bundled synthetic sample match."""
+    if not DEMO_FIXTURE_PATH.is_file():
+        raise HTTPException(status_code=404, detail="Bundled sample match fixture not found.")
+    try:
+        payload = json.loads(DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
+        trace = detect_and_normalize(payload)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load sample match: {exc}") from exc
+
+    report = analyze_match(trace, coach_mode=coach_service.mode)
+    report = await coach_service.enrich_report_with_table_talk(report)
+    storage.save_match(trace, report)
+    return report
+
+
 @app.post("/api/matches/import", response_model=ReviewReport)
-async def import_match(payload: dict[str, Any]) -> ReviewReport:
+async def import_match(request: Request) -> ReviewReport:
+    cl_header = request.headers.get("content-length")
+    if cl_header:
+        try:
+            if int(cl_header) > MAX_IMPORT_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Match payload exceeds {MAX_IMPORT_BYTES // (1024 * 1024)} MB limit.",
+                )
+        except ValueError:
+            pass
+
+    raw = await request.body()
+    if len(raw) > MAX_IMPORT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Match payload exceeds {MAX_IMPORT_BYTES // (1024 * 1024)} MB limit.",
+        )
+
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid match payload: expected a JSON object.")
+
     try:
         trace = detect_and_normalize(payload)
     except Exception as exc:

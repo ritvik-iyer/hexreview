@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { deleteMatch, getHealth, getReview, listAccounts, listMatches, updateMatchMeta } from "./api";
-import { CoachChat, type CoachQuestionRequest } from "./components/CoachChat";
+import { deleteMatch, getHealth, getReview, listAccounts, listMatches, loadDemoMatch, updateMatchMeta } from "./api";
+import { CoachChat, type CoachChatHandle } from "./components/CoachChat";
 import { HexBoard } from "./components/HexBoard";
 import { LuckStatsPanel } from "./components/LuckStatsPanel";
-import { MatchImportModal } from "./components/MatchImportModal";
 import { MatchSidebar } from "./components/MatchSidebar";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { SocialPanel } from "./components/SocialPanel";
@@ -56,7 +55,7 @@ export default function App() {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [activeTab, setActiveTab] = useState<TabId>("turn");
   const [isPlaying, setIsPlaying] = useState(false);
-  const [showImport, setShowImport] = useState(false);
+  const [loadingDemo, setLoadingDemo] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -69,9 +68,8 @@ export default function App() {
   const [inspectTarget, setInspectTarget] = useState<HighlightTarget | null>(null);
   const [pinnedTarget, setPinnedTarget] = useState<HighlightTarget | null>(null);
   const [coachStreaming, setCoachStreaming] = useState(false);
-  const [coachRequest, setCoachRequest] = useState<CoachQuestionRequest | null>(null);
   const [showShortcuts, setShowShortcuts] = useState(false);
-  const coachRequestIdRef = useRef(0);
+  const coachRef = useRef<CoachChatHandle | null>(null);
   const searchSeqRef = useRef(0);
   const searchMountedRef = useRef(false);
 
@@ -183,7 +181,7 @@ export default function App() {
     };
   }, [loadMatch]);
 
-  // Automatically refresh the match library when returning to CatanReview after a game
+  // Automatically refresh the match library when returning to HexReview after a game
   useEffect(() => {
     let lastRefreshMs = 0;
     const triggerRefresh = () => {
@@ -386,9 +384,8 @@ export default function App() {
   }, []);
 
   const askCoach = useCallback((question: string) => {
-    coachRequestIdRef.current += 1;
-    setCoachRequest({ id: coachRequestIdRef.current, text: question });
     setActiveTab("coach");
+    coachRef.current?.ask(question);
   }, []);
 
   // Keyboard shortcuts (see ShortcutsDialog for the list)
@@ -397,14 +394,13 @@ export default function App() {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "Escape") {
         if (showShortcuts) setShowShortcuts(false);
-        else if (showImport) setShowImport(false);
         else {
           clearOverlay();
           setPinnedTarget(null);
         }
         return;
       }
-      if (isTypingTarget(e.target) || showImport) return;
+      if (isTypingTarget(e.target)) return;
       if (e.key === "?") {
         e.preventDefault();
         setShowShortcuts((v) => !v);
@@ -469,7 +465,6 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [
     report,
-    showImport,
     showShortcuts,
     sidebarCollapsed,
     toggleSidebar,
@@ -510,7 +505,6 @@ export default function App() {
     setSelectedAltId(id);
   }, []);
 
-  const openImport = useCallback(() => setShowImport(true), []);
   const closeMobileSidebar = useCallback(() => setMobileSidebarOpen(false), []);
   const openShortcuts = useCallback(() => setShowShortcuts(true), []);
 
@@ -537,24 +531,23 @@ export default function App() {
     return qs.slice(0, 3);
   }, [report, currentSnapshot]);
 
-  const handleImported = async (newReport: ReviewReport) => {
-    setShowImport(false);
-    setReport(newReport);
-    setAccountDraft(newReport.match_meta.pov_account);
-    setCurrentIndex(0);
-    setActiveTab("turn");
-    clearOverlay();
-    // Reset account filter if newly imported match belongs to a different account
-    const nextAcct =
-      selectedAccount &&
-      selectedAccount.toLowerCase() !== newReport.match_meta.pov_account.toLowerCase()
-        ? ""
-        : selectedAccount;
-    if (nextAcct !== selectedAccount) setSelectedAccount(nextAcct);
-    await refreshLibrary(nextAcct, searchQuery).catch(() => {});
-    const url = new URL(window.location.href);
-    url.searchParams.set("match", newReport.match_meta.match_id);
-    window.history.replaceState({}, "", url.toString());
+  const handleLoadDemo = async () => {
+    setLoadingDemo(true);
+    setError(null);
+    try {
+      const demoReport = await loadDemoMatch();
+      setReport(demoReport);
+      setAccountDraft(demoReport.match_meta.pov_account);
+      setCurrentIndex(0);
+      setActiveTab("turn");
+      clearOverlay();
+      setSelectedAccount("");
+      await refreshLibrary("", searchQuery).catch(() => {});
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load sample match.");
+    } finally {
+      setLoadingDemo(false);
+    }
   };
 
   return (
@@ -582,7 +575,7 @@ export default function App() {
             <circle cx="18" cy="18" r="4.5" fill="#FBF8F1" />
           </svg>
           <div>
-            <h1 className="brand-title">CatanReview</h1>
+            <h1 className="brand-title">HexReview</h1>
             <p className="brand-subtitle">
               {report ? report.match_meta.title : "Colonist.io 4-Player Post-Game Match Review"}
             </p>
@@ -635,14 +628,6 @@ export default function App() {
               ? `Coach: ${llmProvider}${llmModel ? ` (${llmModel})` : ""}`
               : "Coach: Local Engine"}
           </span>
-          <button
-            id="btn-open-import"
-            type="button"
-            className="btn btn-primary"
-            onClick={() => setShowImport(true)}
-          >
-            Import Match JSON
-          </button>
         </div>
       </header>
 
@@ -661,7 +646,6 @@ export default function App() {
           onSearchChange={handleSearchChange}
           onSelectMatch={loadMatch}
           onDeleteMatch={handleDeleteMatch}
-          onOpenImport={openImport}
         />
 
         <div className="app-main-area">
@@ -688,15 +672,21 @@ export default function App() {
               <h2 style={{ marginTop: 0, fontFamily: "var(--font-display)" }}>Ready for Your First Match</h2>
               <p style={{ color: "var(--muted)", margin: "0 0 10px", lineHeight: 1.5 }}>
                 Your local match library is clean and empty. Play a 4-player game on <strong>colonist.io</strong> with
-                the passive CatanReview Chrome extension loaded, and it will auto-sync right into your sidebar when the game ends.
+                the passive HexReview Chrome extension loaded, and it will auto-sync right into your sidebar when the game ends.
               </p>
               <p style={{ color: "var(--muted)", fontSize: 12.5, margin: "0 0 18px" }}>
                 {coachMode === "llm"
                   ? `Table-talk LLM analysis ready via ${llmProvider}${llmModel ? ` (${llmModel})` : ""}.`
-                  : "Optional: install Ollama locally on macOS (brew install ollama && ollama pull gemma4:26b, or gemma4:12b on 16 GB) for LLM table-talk analysis."}
+                  : "Optional: run Ollama locally (e.g. ollama pull gemma4:26b, or gemma4:12b on 16 GB RAM) or configure a cloud LLM key in .env for AI coaching and table-talk analysis."}
               </p>
-              <button type="button" className="btn btn-primary" onClick={() => setShowImport(true)}>
-                Import Match JSON
+              <button
+                id="btn-load-demo"
+                type="button"
+                className="btn btn-primary"
+                onClick={handleLoadDemo}
+                disabled={loadingDemo}
+              >
+                {loadingDemo ? "Loading Sample Match..." : "Load Sample Match"}
               </button>
             </main>
           )}
@@ -875,6 +865,7 @@ export default function App() {
 
                   <div className="coach-tab-panel" hidden={activeTab !== "coach"}>
                     <CoachChat
+                      ref={coachRef}
                       matchId={report.match_meta.match_id}
                       currentTurn={currentSnapshot.turn}
                       coachMode={coachMode}
@@ -887,7 +878,6 @@ export default function App() {
                       pinnedTarget={pinnedTarget}
                       onStreamingChange={setCoachStreaming}
                       onJumpToTurn={jumpToTurnKeepTab}
-                      pendingQuestion={coachRequest}
                     />
                   </div>
 
@@ -901,14 +891,6 @@ export default function App() {
 
       {showShortcuts && <ShortcutsDialog onClose={() => setShowShortcuts(false)} />}
 
-      {showImport && (
-        <MatchImportModal
-          accounts={accounts}
-          defaultAccount={selectedAccount}
-          onClose={() => setShowImport(false)}
-          onImported={handleImported}
-        />
-      )}
     </div>
   );
 }

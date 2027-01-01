@@ -524,3 +524,72 @@ def test_reason_without_pips_drops_redundant_pip_restatements():
     assert _reason_without_pips("9/36 pips", ["brick", "wood"]) == "brick, wood"
     assert _reason_without_pips("7 pips across brick, ore, wood", ["brick", "ore", "wood"]) == "brick, ore, wood"
     assert _reason_without_pips("", []) == "balanced production"
+
+
+def test_gemini_uses_header_auth_and_redacts_secrets_in_errors(monkeypatch):
+    from catan_review.coach import _sanitize_error_text
+
+    secret = "AIzaTestSecretKeyValue1234567890"
+    raw_exc = RuntimeError(
+        f"Client error '400 Bad Request' for url 'https://generativelanguage.googleapis.com/v1beta/models/x:generateContent?key={secret}'"
+    )
+    sanitized = _sanitize_error_text(raw_exc, secret)
+    assert secret not in sanitized
+    assert "[REDACTED]" in sanitized
+
+    captured_requests: list[tuple[str, dict[str, str]]] = []
+
+    class FakeResponse:
+        status_code = 400
+
+        def __init__(self, url: str):
+            self._url = url
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            req = httpx.Request("POST", self._url)
+            resp = httpx.Response(400, request=req)
+            raise httpx.HTTPStatusError(f"Bad request for {self._url}?key={secret}", request=req, response=resp)
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method, url, headers=None, json=None):
+            captured_requests.append((str(url), dict(headers or {})))
+            return FakeResponse(str(url))
+
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("LLM_API_KEY", secret)
+    monkeypatch.setenv("LLM_MODEL", "gemini-2.5-flash")
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    trace = MatchTrace.model_validate_json((FIXTURES_DIR / "sample_4p_match.json").read_text())
+    report = analyze_match(trace)
+    coach = CoachService()
+
+    async def _run():
+        return [ev async for ev in coach.stream_answer_question(report, 0, "Why V31 over V17?")]
+
+    evs = asyncio.run(_run())
+    assert len(captured_requests) == 1
+    req_url, req_headers = captured_requests[0]
+    assert "key=" not in req_url
+    assert req_headers.get("x-goog-api-key") == secret
+    done = evs[-1]
+    assert done["type"] == "done"
+    assert done["mode"] == "local_engine"
+    assert done["fallback_reason"] is not None
+    assert secret not in done["fallback_reason"]
+

@@ -402,7 +402,7 @@ def analyze_match(
     if not has_gameplay:
         capture_warning = (
             "No gameplay events were decoded from this capture. "
-            "Reload the CatanReview extension before joining a game on colonist.io "
+            "Reload the HexReview extension before joining a game on colonist.io "
             "so the initial board snapshot is recorded."
         )
         overall_grade = "—"

@@ -306,8 +306,13 @@ button.primary {
   color: #ffffff;
 }
 
-button.primary:hover {
+button.primary:hover:not(:disabled) {
   background: var(--accent-hover);
+}
+
+button.primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 button.secondary {

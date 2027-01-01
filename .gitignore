@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+.ruff_cache/
 backend/.venv/
 .venv/
 
@@ -10,11 +11,18 @@ backend/.venv/
 node_modules/
 web/dist/
 extension/dist/
+/dist/
+coverage/
 *.tsbuildinfo
 
 # Local env & match data
 .env
+.env.*
+!.env.example
 data/
+*.db
+*.db-wal
+*.db-shm
 *.local
 
 # OS / Editor

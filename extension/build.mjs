@@ -40,5 +40,6 @@ await Promise.all([
 cpSync("manifest.json", "dist/manifest.json");
 cpSync("src/popup.html", "dist/popup.html");
 cpSync("src/popup.css", "dist/popup.css");
+cpSync("icons", "dist/icons", { recursive: true });
 
 console.log("Built Chrome extension cleanly into extension/dist/");

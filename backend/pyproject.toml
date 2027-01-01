@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "catan-review"
-version = "0.2.7"
-description = "Local-first Colonist.io 4-player base Catan post-game match review backend"
+version = "0.3.0"
+description = "Local-first post-game match review backend for 4-player hex strategy games on Colonist.io"
 requires-python = ">=3.11"
 license = {text = "MIT"}
 dependencies = [
