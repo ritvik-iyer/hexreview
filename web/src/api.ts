@@ -103,6 +103,7 @@ export interface CoachHistoryItem {
 
 export interface CoachStreamHandlers {
   onStatus?: (status: string) => void;
+  onThinking?: (delta: string) => void;
   onDelta: (delta: string) => void;
   onDone: (resp: CoachResponse) => void;
 }
@@ -153,6 +154,8 @@ export async function askCoachStream(
   const decoder = new TextDecoder();
   let buffer = "";
   let doneCalled = false;
+  let accumulatedAnswer = "";
+  let sawLlmActivity = false;
 
   const processLine = (rawLine: string) => {
     const line = rawLine.trim();
@@ -166,14 +169,19 @@ export async function askCoachStream(
       return;
     }
     if (ev.type === "status" && typeof ev.status === "string") {
+      sawLlmActivity = true;
       handlers.onStatus?.(ev.status);
+    } else if (ev.type === "thinking" && typeof ev.delta === "string") {
+      sawLlmActivity = true;
+      handlers.onThinking?.(ev.delta);
     } else if (ev.type === "delta" && typeof ev.delta === "string") {
+      accumulatedAnswer += ev.delta;
       handlers.onDelta(ev.delta);
     } else if (ev.type === "done") {
       doneCalled = true;
       handlers.onDone({
         turn: typeof ev.turn === "number" ? ev.turn : turn,
-        answer: typeof ev.answer === "string" ? ev.answer : "",
+        answer: typeof ev.answer === "string" && ev.answer.length > 0 ? ev.answer : accumulatedAnswer,
         mode: ev.mode === "llm" ? "llm" : "local_engine",
         suggested_questions: Array.isArray(ev.suggested_questions)
           ? ev.suggested_questions.map((x) => String(x))
@@ -202,9 +210,10 @@ export async function askCoachStream(
   if (!doneCalled) {
     handlers.onDone({
       turn,
-      answer: "",
-      mode: "local_engine",
+      answer: accumulatedAnswer,
+      mode: sawLlmActivity ? "llm" : "local_engine",
       suggested_questions: [],
+      fallback_reason: accumulatedAnswer ? null : "Stream closed before completion",
     });
   }
 }

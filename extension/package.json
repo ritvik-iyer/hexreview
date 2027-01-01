@@ -1,6 +1,6 @@
 {
   "name": "catan-review-extension",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "Strictly passive, post-game-only Colonist.io match recorder (Chrome MV3)",
   "private": true,
   "type": "module",

@@ -2,6 +2,22 @@
 
 All notable changes to **CatanReview** (backend, web app, and passive Chrome MV3 extension) are documented here in reverse chronological order.
 
+## [0.2.6] - 2027-01-01
+
+### Added
+- **Interactive cursor Catan board & floating tooltips:** Added transparent cursor hit layers across all 19 hexes, 9 ports, 72 edges, and 54 vertices (with strict vertex > edge > hex priority), rich floating hover tooltips (resource combos, pips, hit rates, ports, occupancy/distance-rule status, player payouts, robber state), distinct cobalt (`#2563EB`) inspection spotlights alongside green (`#15803D`) engine previews, click-to-pin highlights, dismissible status chips, and an **IDs** toggle showing `V#`/`H#` labels board-wide.
+- **Interactive board-reference chips & safe Markdown (`RichText`):** Added zero-dependency XSS-safe Markdown rendering (headings, bold/italic, bullet/numbered lists, inline/fenced code, blockquotes) that automatically converts `V#`, `E#`, `H#`, `Vertex #`, `Edge #`, and `Hex #` mentions in Coach replies and Turn Review notes into hover/click chips linked to `HexBoard`.
+- **Live streaming thinking deltas:** Emitted `{"type": "thinking", "delta": ...}` SSE events during Ollama, OpenAI, and Anthropic reasoning phases so long Gemma 4 thinking passes stay alive and stream into a collapsible **Thinking... / Thought for Xs** disclosure in the UI.
+- **Chat persistence & New chat reset:** Kept `CoachChat` mounted across tab switches (with a live pulsing dot on the **Ask Coach** tab when responding in the background), persisted per-match conversations in `sessionStorage`, and added a **New chat** reset button.
+
+### Changed
+- **Played vs Engine Recommended comparison in `TurnInspector`:** Separated what was actually played (`PLAYED` card, with `ENGINE BEST` / `MATCHES ENGINE BEST` badges) from engine alternatives (`RECOMMENDED` / `ALTERNATIVE`) with readable hex combos, interactive ref chips, and side-by-side win probabilities plus `±X.X% vs played` deltas for both Opening Draft and main-phase turns.
+- **Antigravity / ChatGPT-style Ask Coach interface:** Replaced the boxed chat chrome with a slim header (`Turn #`, model indicator dot, `New chat`), spacious empty welcome state with starters, compact dark user bubbles, borderless editorial assistant replies with Markdown, collapsible thinking trace with elapsed timer, smart scroll preservation, follow-up chips, and a rounded pill composer (`Enter` to send, `Shift+Enter` newline, circular `↑`/`■` action button).
+- **Lockstep versioning:** Bumped backend (`pyproject.toml`, `api.py`), web (`web/package.json`), and extension (`manifest.json`, `package.json`, `HOOK_VERSION`) to `0.2.6`.
+
+### Fixed
+- **Long-stream reliability:** Extended Vite dev proxy `timeout` / `proxyTimeout` to `300000ms` and updated `askCoachStream` in `web/src/api.ts` to preserve accumulated streamed replies and LLM mode if an SSE stream closes before emitting a final `done` frame.
+
 ## [0.2.5] - 2027-01-01
 
 ### Fixed

@@ -9,6 +9,7 @@ import { SocialPanel } from "./components/SocialPanel";
 import { TurnInspector } from "./components/TurnInspector";
 import { WinProbChart } from "./components/WinProbChart";
 import type { AccountSummary, HighlightTarget, MatchListItem, ReviewReport } from "./types";
+import { buildBoardLookup, sameTarget } from "./utils/boardRefs";
 
 type TabId = "turn" | "social" | "coach" | "luck";
 const SIDEBAR_STORAGE_KEY = "catanreview.sidebarCollapsed";
@@ -44,11 +45,24 @@ export default function App() {
   const [overlayTargets, setOverlayTargets] = useState<HighlightTarget[]>([]);
   const [overlayLabel, setOverlayLabel] = useState<string | undefined>(undefined);
   const [selectedAltId, setSelectedAltId] = useState<string | null>(null);
+  const [inspectTarget, setInspectTarget] = useState<HighlightTarget | null>(null);
+  const [pinnedTarget, setPinnedTarget] = useState<HighlightTarget | null>(null);
+  const [coachStreaming, setCoachStreaming] = useState(false);
+
+  const boardLookup = useMemo(
+    () => (report ? buildBoardLookup(report.geometry) : null),
+    [report]
+  );
 
   const clearOverlay = useCallback(() => {
     setOverlayTargets([]);
     setOverlayLabel(undefined);
     setSelectedAltId(null);
+    setInspectTarget(null);
+  }, []);
+
+  const handlePinRef = useCallback((target: HighlightTarget) => {
+    setPinnedTarget((prev) => (sameTarget(prev, target) ? null : target));
   }, []);
 
   const toggleSidebar = useCallback(() => {
@@ -83,6 +97,7 @@ export default function App() {
       setIsPlaying(false);
       setEditingAccount(false);
       clearOverlay();
+      setPinnedTarget(null);
       try {
         const rep = await getReview(matchId);
         setReport(rep);
@@ -489,7 +504,7 @@ export default function App() {
             </main>
           )}
 
-          {!error && !loading && report && currentSnapshot && (
+          {!error && !loading && report && currentSnapshot && boardLookup && (
             <>
               <section className="summary-strip" aria-label="Match scorecard summary">
                 <div className="summary-bar">
@@ -552,11 +567,16 @@ export default function App() {
                 <div className="left-column">
                   <HexBoard
                     geometry={report.geometry}
+                    lookup={boardLookup}
                     turnSnapshot={currentSnapshot}
                     seatOrder={report.match_meta.players.map((p) => p.color)}
                     povColor={report.match_meta.pov_color}
                     overlayTargets={overlayTargets}
                     overlayDeltaLabel={overlayLabel}
+                    inspectTarget={inspectTarget}
+                    pinnedTarget={pinnedTarget}
+                    onPinTarget={setPinnedTarget}
+                    onClearOverlay={clearOverlay}
                   />
 
                   <WinProbChart
@@ -593,7 +613,10 @@ export default function App() {
                         className={`tab-btn ${activeTab === id ? "active" : ""}`}
                         onClick={() => setActiveTab(id)}
                       >
-                        {label}
+                        <span>{label}</span>
+                        {id === "coach" && coachStreaming && activeTab !== "coach" && (
+                          <span className="tab-live-dot" aria-label="Coach responding" />
+                        )}
                       </button>
                     ))}
                   </div>
@@ -603,7 +626,13 @@ export default function App() {
                       snapshot={currentSnapshot}
                       players={report.match_meta.players}
                       placements={report.placements}
+                      geometry={report.geometry}
+                      lookup={boardLookup}
+                      povColor={report.match_meta.pov_color}
                       selectedAltId={selectedAltId}
+                      pinnedTarget={pinnedTarget}
+                      onHoverRef={setInspectTarget}
+                      onPinRef={handlePinRef}
                       onPreviewOverlay={(targets, label, id) => {
                         setOverlayTargets(targets);
                         setOverlayLabel(label);
@@ -624,15 +653,21 @@ export default function App() {
                     />
                   )}
 
-                  {activeTab === "coach" && (
+                  <div className="coach-tab-panel" hidden={activeTab !== "coach"}>
                     <CoachChat
                       matchId={report.match_meta.match_id}
                       currentTurn={currentSnapshot.turn}
                       coachMode={coachMode}
                       llmModel={llmModel}
                       defaultStarters={starterQuestions}
+                      lookup={boardLookup}
+                      isActiveTab={activeTab === "coach"}
+                      onHoverRef={setInspectTarget}
+                      onPinRef={handlePinRef}
+                      pinnedTarget={pinnedTarget}
+                      onStreamingChange={setCoachStreaming}
                     />
-                  )}
+                  </div>
 
                   {activeTab === "luck" && <LuckStatsPanel luck={report.luck_stats} />}
                 </aside>

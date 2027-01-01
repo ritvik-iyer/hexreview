@@ -909,9 +909,11 @@ class CoachService:
                                 raise RuntimeError(str(chunk_obj["error"]))
                             msg = chunk_obj.get("message") or {}
                             thinking = msg.get("thinking")
-                            if thinking and not thinking_notified:
-                                thinking_notified = True
-                                yield {"type": "status", "status": "thinking"}
+                            if isinstance(thinking, str) and thinking:
+                                if not thinking_notified:
+                                    thinking_notified = True
+                                    yield {"type": "status", "status": "thinking"}
+                                yield {"type": "thinking", "delta": thinking}
                             content = msg.get("content")
                             if isinstance(content, str) and content:
                                 vis, is_thinking = stripper.feed(content)
@@ -979,9 +981,11 @@ class CoachService:
                             continue
                         delta = choices[0].get("delta") or {}
                         reasoning = delta.get("reasoning") or delta.get("reasoning_content")
-                        if reasoning and not thinking_notified:
-                            thinking_notified = True
-                            yield {"type": "status", "status": "thinking"}
+                        if isinstance(reasoning, str) and reasoning:
+                            if not thinking_notified:
+                                thinking_notified = True
+                                yield {"type": "status", "status": "thinking"}
+                            yield {"type": "thinking", "delta": reasoning}
                         content = delta.get("content")
                         if isinstance(content, str) and content:
                             vis, is_thinking = stripper.feed(content)
@@ -1019,9 +1023,13 @@ class CoachService:
                             continue
                         if ev.get("type") == "content_block_delta":
                             d = ev.get("delta") or {}
-                            if d.get("type") == "thinking_delta" and not thinking_notified:
-                                thinking_notified = True
-                                yield {"type": "status", "status": "thinking"}
+                            if d.get("type") == "thinking_delta":
+                                th = d.get("thinking")
+                                if not thinking_notified:
+                                    thinking_notified = True
+                                    yield {"type": "status", "status": "thinking"}
+                                if isinstance(th, str) and th:
+                                    yield {"type": "thinking", "delta": th}
                             elif d.get("type") == "text_delta" and isinstance(d.get("text"), str):
                                 vis, is_thinking = stripper.feed(d["text"])
                                 if is_thinking and not thinking_notified:
@@ -1319,6 +1327,8 @@ class CoachService:
             try:
                 async for ev in self._stream_llm_events(messages):
                     if ev["type"] == "status":
+                        yield ev
+                    elif ev["type"] == "thinking" and ev.get("delta"):
                         yield ev
                     elif ev["type"] == "delta" and ev.get("delta"):
                         collected.append(ev["delta"])

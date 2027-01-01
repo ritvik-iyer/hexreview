@@ -2,18 +2,27 @@ import React from "react";
 import { PLAYER_HEX_COLORS, PLAYER_TEXT_COLORS } from "../api";
 import type {
   AlternativeMove,
+  BoardGeometryPayload,
   Color,
   HighlightTarget,
   PlacementGrade,
   PlayerInfo,
   TurnSnapshot,
 } from "../types";
+import type { BoardLookup } from "../utils/boardRefs";
+import { RichText } from "./RichText";
 
 interface TurnInspectorProps {
   snapshot: TurnSnapshot;
   players: PlayerInfo[];
   placements: PlacementGrade[];
+  geometry: BoardGeometryPayload;
+  lookup: BoardLookup;
+  povColor: Color;
   selectedAltId: string | null;
+  pinnedTarget?: HighlightTarget | null;
+  onHoverRef: (target: HighlightTarget | null) => void;
+  onPinRef: (target: HighlightTarget) => void;
   onPreviewOverlay: (targets: HighlightTarget[], label: string, id: string | null) => void;
   onClearOverlay: () => void;
 }
@@ -54,11 +63,33 @@ function summarizeEvent(ev: Record<string, unknown>, nameMap: Record<string, str
   return "";
 }
 
+function summarizeDecisionEvents(events: Array<Record<string, unknown>>, nameMap: Record<string, string>): string {
+  const parts = events
+    .filter((ev) => {
+      const t = String(ev.type ?? "");
+      return t !== "roll_dice" && t !== "end_turn" && t !== "chat_message" && t !== "trade_offer" && t !== "trade_response" && t !== "trade_cancel";
+    })
+    .map((ev) => summarizeEvent(ev, nameMap))
+    .filter((s) => s.length > 0);
+  if (parts.length === 0) return "Held cards & ended turn";
+  return parts.join(" · ");
+}
+
+function formatDeltaPct(delta: number): string {
+  const pct = delta * 100;
+  return `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`;
+}
+
 export const TurnInspector: React.FC<TurnInspectorProps> = ({
   snapshot,
   players,
   placements,
+  lookup,
+  povColor,
   selectedAltId,
+  pinnedTarget,
+  onHoverRef,
+  onPinRef,
   onPreviewOverlay,
   onClearOverlay,
 }) => {
@@ -73,6 +104,22 @@ export const TurnInspector: React.FC<TurnInspectorProps> = ({
     .filter((ev) => ev.type !== "end_turn" && ev.type !== "chat_message")
     .map((ev, i) => ({ id: i, text: summarizeEvent(ev, nameMap) }))
     .filter((x) => x.text.length > 0);
+
+  const togglePreview = (targets: HighlightTarget[], label: string, id: string) => {
+    if (selectedAltId === id) {
+      onClearOverlay();
+    } else {
+      onPreviewOverlay(targets, label, id);
+    }
+  };
+
+  const mainActiveProb =
+    snapshot.alternatives.length > 0
+      ? (snapshot.win_probs[povColor] ?? 0)
+      : (snapshot.win_probs[snapshot.active_player] ?? 0);
+  const mainBestAltDelta = snapshot.alternatives[0]?.win_prob_delta ?? 0;
+  const mainMatchesBest = snapshot.alternatives.length > 0 && mainBestAltDelta <= 0.005;
+  const mainPlayedSummary = summarizeDecisionEvents(snapshot.events, nameMap);
 
   return (
     <div className="inspector-body" style={{ gap: 14 }}>
@@ -122,81 +169,238 @@ export const TurnInspector: React.FC<TurnInspectorProps> = ({
 
       <div>
         <h3 className="section-label">Coach Note</h3>
-        <div className="coach-note-box">{snapshot.coach_note}</div>
+        <div className="coach-note-box">
+          <RichText
+            text={snapshot.coach_note}
+            lookup={lookup}
+            onHoverRef={onHoverRef}
+            onPinRef={onPinRef}
+            pinnedTarget={pinnedTarget}
+            inlineOnly
+          />
+        </div>
       </div>
 
-      {placementsForTurn.length > 0 && placementsForTurn.map((placement) => (
-        <div key={`placement-${placement.pick_index}`}>
-          <h3 className="section-label">
-            Opening Draft Pick #{placement.pick_index + 1} · {nameMap[placement.player] ?? placement.player} · Grade {placement.grade}
-          </h3>
-          <p className="social-copy" style={{ marginBottom: 8 }}>
-            {placement.note}
-          </p>
-          <div className="alt-list">
-            {placement.top_alternatives.map((cand) => {
-              const cid = `place-${placement.pick_index}-${cand.vertex_id}`;
-              const label = `${cand.win_prob_delta >= 0 ? "+" : ""}${(cand.win_prob_delta * 100).toFixed(1)}%`;
-              const targets: HighlightTarget[] = [
-                { kind: "vertex", vertex_id: cand.vertex_id, label: `V${cand.vertex_id}` },
-                { kind: "edge", edge_id: cand.road_edge_id, label: `E${cand.road_edge_id}` },
-              ];
-              return (
-                <button
-                  key={cid}
-                  type="button"
-                  className={`alt-row ${selectedAltId === cid ? "selected" : ""}`}
-                  onMouseEnter={() => onPreviewOverlay(targets, label, cid)}
-                  onMouseLeave={() => {
-                    if (selectedAltId !== cid) onClearOverlay();
-                  }}
-                  onClick={() => onPreviewOverlay(targets, label, cid)}
-                >
-                  <div className="alt-top">
-                    <span className="alt-label">
-                      Vertex V{cand.vertex_id} + Road E{cand.road_edge_id} ({cand.pips} pips)
-                    </span>
-                    <span className={`delta-num ${cand.win_prob_delta >= 0 ? "pos" : "neg"}`}>
-                      {label}
-                    </span>
-                  </div>
-                  <div className="alt-desc">
-                    {cand.resources.join(", ")} · {cand.reason}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      ))}
+      {/* Opening Draft: Explicit Played vs Engine Recommendation */}
+      {placementsForTurn.length > 0 &&
+        placementsForTurn.map((placement) => {
+          const isBest = Math.abs(placement.win_prob_delta) <= 0.008;
+          const playedId = `played-place-${placement.pick_index}`;
+          const playedTargets: HighlightTarget[] = [
+            { kind: "vertex", vertex_id: placement.vertex_id, label: `V${placement.vertex_id}` },
+            { kind: "edge", edge_id: placement.road_edge_id, label: `E${placement.road_edge_id}` },
+          ];
+          const altCandidates = placement.top_alternatives.filter(
+            (cand) => !(cand.vertex_id === placement.vertex_id && cand.road_edge_id === placement.road_edge_id)
+          );
+          const hasBetterAlt = altCandidates.some((c) => c.win_prob_delta > 0.008);
 
-      {placementsForTurn.length === 0 && snapshot.alternatives.length > 0 && (
-        <div>
-          <h3 className="section-label">Engine Alternatives (Hover to preview)</h3>
-          <div className="alt-list">
-            {snapshot.alternatives.map((alt: AlternativeMove) => {
-              const deltaLbl = `${alt.win_prob_delta >= 0 ? "+" : ""}${(alt.win_prob_delta * 100).toFixed(1)}%`;
-              return (
+          return (
+            <div key={`placement-${placement.pick_index}`}>
+              <h3 className="section-label">
+                Played vs Engine Pick · #{placement.pick_index + 1} ({nameMap[placement.player] ?? placement.player}) · Grade {placement.grade}
+              </h3>
+              <p className="social-copy" style={{ marginBottom: 8 }}>
+                <RichText
+                  text={placement.note}
+                  lookup={lookup}
+                  onHoverRef={onHoverRef}
+                  onPinRef={onPinRef}
+                  pinnedTarget={pinnedTarget}
+                  inlineOnly
+                />
+              </p>
+
+              <div className="compare-stack">
+                {/* PLAYED card */}
                 <button
-                  key={alt.id}
                   type="button"
-                  className={`alt-row ${selectedAltId === alt.id ? "selected" : ""}`}
-                  onMouseEnter={() => onPreviewOverlay(alt.highlights, deltaLbl, alt.id)}
+                  className={`compare-card played ${selectedAltId === playedId ? "selected" : ""}`}
+                  onMouseEnter={() => onPreviewOverlay(playedTargets, "Played", playedId)}
                   onMouseLeave={() => {
-                    if (selectedAltId !== alt.id) onClearOverlay();
+                    if (selectedAltId !== playedId) onClearOverlay();
                   }}
-                  onClick={() => onPreviewOverlay(alt.highlights, deltaLbl, alt.id)}
+                  onClick={() => togglePreview(playedTargets, "Played", playedId)}
                 >
-                  <div className="alt-top">
-                    <span className="alt-label">{alt.label}</span>
-                    <span className={`delta-num ${alt.win_prob_delta >= 0 ? "pos" : "neg"}`}>
-                      {deltaLbl}
+                  <div className="compare-card-main">
+                    <div className="compare-badge-row">
+                      <span className="compare-badge played">PLAYED</span>
+                      {isBest && <span className="compare-badge best">ENGINE BEST</span>}
+                    </div>
+                    <div className="compare-title">{lookup.vertexCombo(placement.vertex_id)}</div>
+                    <div className="compare-sub">
+                      V{placement.vertex_id} · Road E{placement.road_edge_id} · {placement.pips} pips
+                    </div>
+                  </div>
+                  <div className="compare-prob-col">
+                    <span className="compare-prob">{(placement.win_prob * 100).toFixed(1)}%</span>
+                    <span className={`compare-delta ${isBest ? "pos" : "neg"}`}>
+                      {isBest ? "Top pick" : `${formatDeltaPct(placement.win_prob_delta)} vs best`}
                     </span>
                   </div>
-                  <div className="alt-desc">{alt.description}</div>
                 </button>
-              );
-            })}
+
+                {altCandidates.length > 0 && (
+                  <>
+                    <div className="compare-sublabel">
+                      {hasBetterAlt ? "Engine Recommended Alternatives" : "Other Engine Candidates"}
+                    </div>
+                    {altCandidates.map((cand, idx) => {
+                      const cid = `place-${placement.pick_index}-${cand.vertex_id}-${cand.road_edge_id}`;
+                      const isRec = idx === 0 && cand.win_prob_delta > 0.008;
+                      const deltaLbl = formatDeltaPct(cand.win_prob_delta);
+                      const targets: HighlightTarget[] = [
+                        { kind: "vertex", vertex_id: cand.vertex_id, label: `V${cand.vertex_id}` },
+                        { kind: "edge", edge_id: cand.road_edge_id, label: `E${cand.road_edge_id}` },
+                      ];
+                      return (
+                        <button
+                          key={cid}
+                          type="button"
+                          className={`compare-card ${isRec ? "recommended" : ""} ${selectedAltId === cid ? "selected" : ""}`}
+                          onMouseEnter={() => onPreviewOverlay(targets, deltaLbl, cid)}
+                          onMouseLeave={() => {
+                            if (selectedAltId !== cid) onClearOverlay();
+                          }}
+                          onClick={() => togglePreview(targets, deltaLbl, cid)}
+                        >
+                          <div className="compare-card-main">
+                            <div className="compare-badge-row">
+                              <span className={`compare-badge ${isRec ? "best" : "alt"}`}>
+                                {isRec ? "RECOMMENDED" : "ALTERNATIVE"}
+                              </span>
+                            </div>
+                            <div className="compare-title">{lookup.vertexCombo(cand.vertex_id)}</div>
+                            <div className="compare-sub">
+                              V{cand.vertex_id} · Road E{cand.road_edge_id} · {cand.pips} pips · {cand.resources.join(", ")} · {cand.reason}
+                            </div>
+                          </div>
+                          <div className="compare-prob-col">
+                            <span className="compare-prob">{(cand.win_prob * 100).toFixed(1)}%</span>
+                            <span className={`compare-delta ${cand.win_prob_delta > 0 ? "pos" : cand.win_prob_delta < 0 ? "neg" : ""}`}>
+                              {deltaLbl} vs played
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+              </div>
+            </div>
+          );
+        })}
+
+      {/* Main-Phase: Explicit Played vs Engine Recommendation */}
+      {placementsForTurn.length === 0 && (
+        <div>
+          <h3 className="section-label">
+            {snapshot.alternatives.length > 0 ? "Played vs Engine Recommendation" : "Action Taken This Turn"}
+          </h3>
+          <div className="compare-stack">
+            <div
+              role={snapshot.actual_highlights.length > 0 ? "button" : undefined}
+              tabIndex={snapshot.actual_highlights.length > 0 ? 0 : undefined}
+              className={`compare-card played static-able ${snapshot.actual_highlights.length > 0 ? "clickable" : ""} ${selectedAltId === "played-main" ? "selected" : ""}`}
+              onMouseEnter={() => {
+                if (snapshot.actual_highlights.length > 0) {
+                  onPreviewOverlay(snapshot.actual_highlights, "Played", "played-main");
+                }
+              }}
+              onMouseLeave={() => {
+                if (selectedAltId !== "played-main") onClearOverlay();
+              }}
+              onClick={() => {
+                if (snapshot.actual_highlights.length > 0) {
+                  togglePreview(snapshot.actual_highlights, "Played", "played-main");
+                }
+              }}
+            >
+              <div className="compare-card-main">
+                <div className="compare-badge-row">
+                  <span className="compare-badge played">PLAYED</span>
+                  {mainMatchesBest && (
+                    <span className="compare-badge best">MATCHES ENGINE BEST</span>
+                  )}
+                </div>
+                <div className="compare-title">
+                  <RichText
+                    text={mainPlayedSummary}
+                    lookup={lookup}
+                    onHoverRef={onHoverRef}
+                    onPinRef={onPinRef}
+                    pinnedTarget={pinnedTarget}
+                    inlineOnly
+                  />
+                </div>
+                {snapshot.roll_total !== null && (
+                  <div className="compare-sub">
+                    {nameMap[snapshot.active_player] ?? snapshot.active_player} rolled {snapshot.roll_total}
+                  </div>
+                )}
+              </div>
+              <div className="compare-prob-col">
+                <span className="compare-prob">{(mainActiveProb * 100).toFixed(1)}%</span>
+                <span className="compare-delta muted">
+                  {snapshot.alternatives.length > 0 ? "Your equity" : "Active equity"}
+                </span>
+              </div>
+            </div>
+
+            {snapshot.alternatives.length > 0 && (
+              <>
+                <div className="compare-sublabel">
+                  {mainBestAltDelta > 0.005
+                    ? "Engine Recommended Better Line (hover to preview)"
+                    : "Other Engine Lines Considered (hover to preview)"}
+                </div>
+                {snapshot.alternatives.map((alt: AlternativeMove, idx: number) => {
+                  const isRec = idx === 0 && alt.win_prob_delta > 0.005;
+                  const deltaLbl = formatDeltaPct(alt.win_prob_delta);
+                  const fmt = lookup.formatAlternativeLabel(alt.label);
+                  return (
+                    <button
+                      key={alt.id}
+                      type="button"
+                      className={`compare-card ${isRec ? "recommended" : ""} ${selectedAltId === alt.id ? "selected" : ""}`}
+                      onMouseEnter={() => onPreviewOverlay(alt.highlights, deltaLbl, alt.id)}
+                      onMouseLeave={() => {
+                        if (selectedAltId !== alt.id) onClearOverlay();
+                      }}
+                      onClick={() => togglePreview(alt.highlights, deltaLbl, alt.id)}
+                    >
+                      <div className="compare-card-main">
+                        <div className="compare-badge-row">
+                          <span className={`compare-badge ${isRec ? "best" : "alt"}`}>
+                            {isRec ? "RECOMMENDED" : "ALTERNATIVE"}
+                          </span>
+                          {fmt.refCode && (
+                            <span className="compare-ref-tag">{fmt.refCode}</span>
+                          )}
+                        </div>
+                        <div className="compare-title">{fmt.title}</div>
+                        <div className="compare-sub">
+                          <RichText
+                            text={alt.description}
+                            lookup={lookup}
+                            onHoverRef={onHoverRef}
+                            onPinRef={onPinRef}
+                            pinnedTarget={pinnedTarget}
+                            inlineOnly
+                          />
+                        </div>
+                      </div>
+                      <div className="compare-prob-col">
+                        <span className="compare-prob">{(alt.win_prob * 100).toFixed(1)}%</span>
+                        <span className={`compare-delta ${alt.win_prob_delta > 0 ? "pos" : alt.win_prob_delta < 0 ? "neg" : ""}`}>
+                          {deltaLbl} vs played
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </>
+            )}
           </div>
         </div>
       )}
@@ -218,7 +422,7 @@ export const TurnInspector: React.FC<TurnInspectorProps> = ({
       )}
 
       <div>
-        <h3 className="section-label">Actions This Turn</h3>
+        <h3 className="section-label">Full Turn Log</h3>
         <div className="event-feed">
           {formattedEvents.length === 0 ? (
             <div className="event-line" style={{ color: "var(--muted)" }}>
@@ -227,7 +431,14 @@ export const TurnInspector: React.FC<TurnInspectorProps> = ({
           ) : (
             formattedEvents.map((item) => (
               <div key={item.id} className="event-line">
-                {item.text}
+                <RichText
+                  text={item.text}
+                  lookup={lookup}
+                  onHoverRef={onHoverRef}
+                  onPinRef={onPinRef}
+                  pinnedTarget={pinnedTarget}
+                  inlineOnly
+                />
               </div>
             ))
           )}

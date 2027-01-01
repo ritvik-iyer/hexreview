@@ -286,6 +286,7 @@ def test_coach_stream_answer_question_offline_and_mocked_llm(monkeypatch):
     async def fake_stream(messages, max_tokens=2048, temperature=0.35):
         seen_messages.extend(messages)
         yield {"type": "status", "status": "thinking"}
+        yield {"type": "thinking", "delta": "Checking pip scarcity..."}
         yield {"type": "delta", "delta": "Your pick lacked "}
         yield {"type": "delta", "delta": "ore and brick."}
 
@@ -305,6 +306,7 @@ def test_coach_stream_answer_question_offline_and_mocked_llm(monkeypatch):
 
     evs = asyncio.run(collect_mock())
     assert evs[0] == {"type": "status", "status": "thinking"}
+    assert evs[1] == {"type": "thinking", "delta": "Checking pip scarcity..."}
     assert [e["delta"] for e in evs if e["type"] == "delta"] == ["Your pick lacked ", "ore and brick."]
     assert evs[-1]["type"] == "done"
     assert evs[-1]["mode"] == "llm"
@@ -376,6 +378,7 @@ def test_ollama_native_chat_streaming_and_empty_think_retry(monkeypatch):
     assert calls[0][1]["options"]["num_predict"] == 4096
     assert "think" not in calls[0][1]
     assert evs1[0] == {"type": "status", "status": "thinking"}
+    assert evs1[1] == {"type": "thinking", "delta": "Comparing 9-6-12 vs 9-5-10"}
     assert [e["delta"] for e in evs1 if e["type"] == "delta"] == [
         "Point the road ",
         "toward the 3:1 port.",
