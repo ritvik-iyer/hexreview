@@ -2,13 +2,13 @@
 
 All notable changes to **CatanReview** (backend, web app, and passive Chrome MV3 extension) are documented here in reverse chronological order.
 
-## [0.2.4] - 2027-01-01
+## [0.2.4] - 2027-01-01 (`2503e12`)
 
 ### Added
 - **Streaming Coach LLM responses (SSE):** Added `POST /api/matches/{match_id}/coach/stream` with token-by-token streaming for Ollama, OpenAI, Anthropic, and Gemini, plus a **Stop** button (`AbortController`) in the Ask Coach tab.
 - **Stateful thinking-tag stream stripper:** Added `_ThinkingTagStripper` in `backend/catan_review/coach.py` to strip `<think>...</think>` and `<|channel>thought...<channel|>` blocks cleanly across split streaming chunks and surface `"Thinking..."` status for `delta.reasoning` / `delta.reasoning_content` tokens without leaking reasoning traces.
 - **Multi-turn Coach memory:** Extended `CoachRequest` with optional `history` (`CoachChatMessage[]`) so follow-up questions in the Ask Coach tab preserve conversation context.
-- **Versioned Changelog:** Added this `CHANGELOG.md` to track fixes and releases by named version.
+- **Versioned Changelog & Lockstep Versioning:** Added this `CHANGELOG.md` and synchronized all component versions (`backend/pyproject.toml`, `backend/catan_review/api.py`, `web/package.json`, `extension/package.json`, `extension/manifest.json`, and `HOOK_VERSION`) to `0.2.4`. All future releases keep backend, web, and extension versions strictly in lockstep.
 
 ### Changed
 - **Deeply grounded Coach context & prompt:** Rebuilt `CoachService._build_turn_context()` and the Coach system prompt to include full board resource scarcity pips, exact hex-intersection notation (e.g., `9-5-10 -> V14 [9-ore / 5-wheat / 10-wood = 11 pips]`), coastal port adjacency, all 8 Opening Draft picks plus top CRN alternatives, a notable high-pip intersection directory, per-player per-resource pip production, turn actions, match-wide key moments/dice luck, and an explicit simulator transparency note explaining that CRN rollouts omit human-to-human trade negotiation.
