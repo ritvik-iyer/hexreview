@@ -628,7 +628,8 @@ export default function App() {
                     <CoachChat
                       matchId={report.match_meta.match_id}
                       currentTurn={currentSnapshot.turn}
-                      coachMode={report.match_meta.coach_mode}
+                      coachMode={coachMode}
+                      llmModel={llmModel}
                       defaultStarters={starterQuestions}
                     />
                   )}

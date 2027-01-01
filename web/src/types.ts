@@ -372,4 +372,5 @@ export interface CoachResponse {
   answer: string;
   mode: "llm" | "local_engine";
   suggested_questions: string[];
+  fallback_reason?: string | null;
 }

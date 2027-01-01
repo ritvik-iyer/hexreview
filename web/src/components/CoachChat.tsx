@@ -7,6 +7,7 @@ interface CoachMessage {
   turn: number;
   text: string;
   mode?: "llm" | "local_engine";
+  fallbackReason?: string | null;
   streaming?: boolean;
   status?: string;
 }
@@ -15,6 +16,7 @@ interface CoachChatProps {
   matchId: string;
   currentTurn: number;
   coachMode: "llm" | "local_engine";
+  llmModel?: string | null;
   defaultStarters: string[];
 }
 
@@ -22,6 +24,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
   matchId,
   currentTurn,
   coachMode,
+  llmModel,
   defaultStarters,
 }) => {
   const [messages, setMessages] = useState<CoachMessage[]>([]);
@@ -135,6 +138,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
                       turn: resp.turn,
                       text: resp.answer || m.text || "No response returned.",
                       mode: resp.mode,
+                      fallbackReason: resp.fallback_reason ?? null,
                       streaming: false,
                       status: undefined,
                     }
@@ -181,7 +185,7 @@ export const CoachChat: React.FC<CoachChatProps> = ({
       <div className="coach-top-strip">
         <div className="coach-anchor">
           <span>Anchored to Turn {currentTurn}</span>
-          <span>{coachMode === "llm" ? "LLM + Engine" : "Local Engine"}</span>
+          <span>{coachMode === "llm" ? `${llmModel ?? "LLM"} + Engine` : "Local Engine"}</span>
         </div>
 
         <div className="starter-questions">
@@ -209,9 +213,17 @@ export const CoachChat: React.FC<CoachChatProps> = ({
           messages.map((m) => (
             <div key={m.id} className={`msg ${m.role}`}>
               {m.role === "assistant" && (
-                <div className="msg-meta">
-                  Coach · Turn {m.turn} · {m.mode === "llm" ? "LLM" : "Deterministic Engine"}
-                </div>
+                <>
+                  <div className="msg-meta">
+                    Coach · Turn {m.turn} ·{" "}
+                    {m.mode === "llm" ? (llmModel ?? "LLM") : "Deterministic Engine"}
+                  </div>
+                  {m.fallbackReason && (
+                    <div className="msg-fallback-note">
+                      LLM unavailable ({m.fallbackReason}) — showing deterministic engine summary.
+                    </div>
+                  )}
+                </>
               )}
               {m.text ? (
                 <>

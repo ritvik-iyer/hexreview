@@ -601,3 +601,4 @@ class CoachResponse(BaseModel):
     answer: str
     mode: Literal["llm", "local_engine"]
     suggested_questions: list[str]
+    fallback_reason: Optional[str] = None

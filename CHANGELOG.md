@@ -2,6 +2,18 @@
 
 All notable changes to **CatanReview** (backend, web app, and passive Chrome MV3 extension) are documented here in reverse chronological order.
 
+## [0.2.5] - 2027-01-01
+
+### Fixed
+- **Silent Ollama / Gemma 4 fallback in Ask Coach:** Switched `CoachService` from Ollama's OpenAI-compatible `/v1/chat/completions` endpoint (which ignores `think` control and can exhaust default token budgets on reasoning traces with empty `delta.content`) to Ollama's native `POST /api/chat` NDJSON streaming and non-streaming endpoints with explicit `options: {"num_ctx": 16384, "num_predict": 4096}`, a `180s` read timeout, automatic one-shot `think=False` retry when a chat stream produces empty visible content (omitted for `format: "json"` calls to avoid Ollama #15260), and `LLM_THINK` env override (`auto|true|false`).
+- **Silent error swallowing & stale Coach mode:** Logged LLM errors with `logging.getLogger(__name__)`, added `fallback_reason` to `CoachResponse` and SSE `done` events, rendered an amber fallback warning banner in `CoachChat` whenever the deterministic engine answers instead of the configured LLM, increased `/api/tags` probe timeout from `0.4s` to `2.0s` (keeping cached models on transient timeout and shortening negative cache TTL to `5s`), and passed live `coachMode` / `llmModel` from `/api/health` in `App.tsx`.
+- **Fallback keyword mis-routing on placement questions:** Removed bare `"block"` from robber keywords and expanded placement keywords (`settle`, `setup`, `pointing`, `spacing`, `road direction`) in `_local_answer()` so questions like `"Doesn't that block our settle spacing..."` no longer trigger unrelated robber summaries, and formatted setup vertices with hex numbers/terrains instead of opaque vertex IDs.
+- **Setup road-direction dead-end bug (`_best_road_edge`):** Removed the invalid `+2.0` port bonus on the unbuildable 1-edge neighbor vertex and updated setup road scoring in `backend/catan_review/evaluator.py` to evaluate legal 1-hop and 2-hop open expansion spots and coastal ports while strongly penalizing blocked/cramped corridors and dead-ends.
+
+### Changed
+- **Richer Coach placement context & clean message alternation:** Folded verified match/turn context into a single `system` message (removing the synthetic `"Understood..."` assistant prefill) with strict `user`/`assistant` role normalization, added 1-road/2-road reachability and dead-end crowding notes to Opening Draft roads and alternatives, and added `combined R1+R2 pips` highlighting `[MISSING]` 0-pip resources for Round 2 placement alternatives.
+- **Lockstep versioning:** Bumped backend (`pyproject.toml`, `api.py`), web (`web/package.json`), and extension (`manifest.json`, `package.json`, `HOOK_VERSION`) to `0.2.5`.
+
 ## [0.2.4] - 2027-01-01 (`2503e12`)
 
 ### Added

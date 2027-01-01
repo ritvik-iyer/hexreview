@@ -178,6 +178,7 @@ export async function askCoachStream(
         suggested_questions: Array.isArray(ev.suggested_questions)
           ? ev.suggested_questions.map((x) => String(x))
           : [],
+        fallback_reason: typeof ev.fallback_reason === "string" ? ev.fallback_reason : null,
       });
     }
   };

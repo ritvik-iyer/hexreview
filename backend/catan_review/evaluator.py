@@ -621,19 +621,65 @@ def _best_road_edge(state: GameState, color: Color, vid: int) -> int:
     if not legal:
         return state.graph.vertex_to_edges[vid][0]
 
+    g = state.graph
+    vid_neighbors = set(g.vertex_to_vertices[vid])
+
+    def is_open_after_vid(target: int) -> bool:
+        if target == vid or target in vid_neighbors:
+            return False
+        return state.is_vertex_open_for_settlement(target)
+
     def edge_val(eid: int) -> float:
-        v1, v2 = state.graph.edge_to_vertices[eid]
+        v1, v2 = g.edge_to_vertices[eid]
         other = v2 if v1 == vid else v1
-        best = 0.0
-        for nxt in state.graph.vertex_to_vertices[other]:
+        occ_other = state.vertex_owner.get(other)
+        if occ_other is not None and occ_other[0] != color:
+            return -100.0
+
+        open_1hop = 0
+        best_1hop = 0.0
+        open_2hop = 0
+        best_2hop = 0.0
+
+        for nxt in g.vertex_to_vertices[other]:
             if nxt == vid:
                 continue
-            if state.is_vertex_open_for_settlement(nxt):
+            if is_open_after_vid(nxt):
+                open_1hop += 1
                 s = _objective_spot_metrics(state, color, nxt, round_num=2)[0]
-                best = max(best, s)
-        if other in state.graph.port_by_vertex:
-            best += 2.0
-        return best
+                if nxt in g.port_by_vertex:
+                    s += 1.5
+                if s > best_1hop:
+                    best_1hop = s
+
+            occ_nxt = state.vertex_owner.get(nxt)
+            if occ_nxt is not None and occ_nxt[0] != color:
+                continue
+            for nxt2 in g.vertex_to_vertices[nxt]:
+                if nxt2 == vid or nxt2 == other:
+                    continue
+                if is_open_after_vid(nxt2):
+                    open_2hop += 1
+                    s2 = _objective_spot_metrics(state, color, nxt2, round_num=2)[0]
+                    if nxt2 in g.port_by_vertex:
+                        s2 += 1.0
+                    if s2 > best_2hop:
+                        best_2hop = s2
+
+        if open_1hop == 0 and open_2hop == 0:
+            return -50.0
+
+        crowding = sum(
+            1 for nbr in g.vertex_to_vertices[other] if nbr != vid and nbr in state.vertex_owner
+        )
+        return (
+            best_1hop
+            + 0.35 * best_2hop
+            + 0.6 * open_1hop
+            + 0.15 * min(open_2hop, 3)
+            - 2.0 * crowding
+            - (3.5 if open_1hop == 0 else 0.0)
+        )
 
     return max(legal, key=edge_val)
 

@@ -37,7 +37,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="CatanReview API",
-    version="0.2.4",
+    version="0.2.5",
     description="Local-first Colonist.io 4-player base Catan post-game match review API",
     lifespan=lifespan,
 )

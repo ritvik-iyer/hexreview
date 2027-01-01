@@ -1032,6 +1032,17 @@ select {
   font-weight: 600;
 }
 
+.msg-fallback-note {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--warn);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-sm);
+  padding: 5px 8px;
+  margin-bottom: 6px;
+}
+
 .msg-status {
   color: var(--muted);
   font-style: italic;

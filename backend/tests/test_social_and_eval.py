@@ -5,11 +5,18 @@ import json
 import time
 from pathlib import Path
 
+import httpx
+
 from catan_review.analyzer import analyze_match
 from catan_review.board import BoardGraph, build_standard_board_spec
 from catan_review.coach import CoachService
 from catan_review.engine import GameState
-from catan_review.evaluator import analytical_win_probs, compute_dice_luck, expected_turns_to_win
+from catan_review.evaluator import (
+    _best_road_edge,
+    analytical_win_probs,
+    compute_dice_luck,
+    expected_turns_to_win,
+)
 from catan_review.schema import MatchTrace, RollDiceEvent, SetupSettlementEvent
 
 FIXTURES_DIR = Path(__file__).resolve().parents[2] / "fixtures"
@@ -303,3 +310,203 @@ def test_coach_stream_answer_question_offline_and_mocked_llm(monkeypatch):
     assert evs[-1]["mode"] == "llm"
     assert evs[-1]["answer"] == "Your pick lacked ore and brick."
     assert any(m["content"] == "Why was my placement bad?" for m in seen_messages)
+
+
+def test_ollama_native_chat_streaming_and_empty_think_retry(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("LLM_MODEL", "gemma4:26b")
+    monkeypatch.setenv("LLM_THINK", "auto")
+    coach = CoachService()
+
+    calls: list[tuple[str, dict]] = []
+    scripted_streams = [
+        [
+            json.dumps({"message": {"thinking": "Comparing 9-6-12 vs 9-5-10"}, "done": False}),
+            json.dumps({"message": {"content": "Point the road "}, "done": False}),
+            json.dumps({"message": {"content": "toward the 3:1 port."}, "done": False}),
+            json.dumps({"done": True}),
+        ],
+        [
+            json.dumps({"message": {"thinking": "Reasoning budget exhausted..."}, "done": True}),
+        ],
+        [
+            json.dumps({"message": {"content": "Direct answer."}, "done": True}),
+        ],
+    ]
+
+    class FakeStreamResp:
+        def __init__(self, lines):
+            self._lines = lines
+
+        def raise_for_status(self):
+            return None
+
+        async def aiter_lines(self):
+            for ln in self._lines:
+                yield ln
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def stream(self, method, url, json=None, headers=None):
+            calls.append((url, json or {}))
+            return FakeStreamResp(scripted_streams.pop(0))
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    async def run_normal():
+        return [ev async for ev in coach._stream_llm_events([{"role": "user", "content": "hi"}])]
+
+    evs1 = asyncio.run(run_normal())
+    assert calls[0][0].endswith("/api/chat")
+    assert calls[0][1]["options"]["num_ctx"] == 16384
+    assert calls[0][1]["options"]["num_predict"] == 4096
+    assert "think" not in calls[0][1]
+    assert evs1[0] == {"type": "status", "status": "thinking"}
+    assert [e["delta"] for e in evs1 if e["type"] == "delta"] == [
+        "Point the road ",
+        "toward the 3:1 port.",
+    ]
+
+    async def run_retry():
+        return [ev async for ev in coach._stream_llm_events([{"role": "user", "content": "hi"}])]
+
+    evs2 = asyncio.run(run_retry())
+    assert len(calls) == 3
+    assert calls[1][0].endswith("/api/chat")
+    assert calls[2][1].get("think") is False
+    assert any(e["type"] == "status" and "Retrying" in e["status"] for e in evs2)
+    assert [e["delta"] for e in evs2 if e["type"] == "delta"] == ["Direct answer."]
+
+
+def test_build_chat_messages_normalizes_roles_and_includes_road_and_combined_pips():
+    trace = MatchTrace.model_validate_json((FIXTURES_DIR / "sample_4p_match.json").read_text())
+    report = analyze_match(trace)
+    coach = CoachService()
+
+    history = [
+        {"role": "assistant", "text": "Leading assistant message should be dropped"},
+        {"role": "user", "text": "First question"},
+        {"role": "user", "text": "Second consecutive question"},
+        {"role": "assistant", "text": "First answer"},
+        {"role": "assistant", "text": "Second consecutive answer"},
+    ]
+    _, messages = coach._build_chat_messages(report, 0, "Final question?", history=history)
+    assert messages[0]["role"] == "system"
+    assert "BOARD RESOURCE SCARCITY" in messages[0]["content"]
+    assert "toward V" in messages[0]["content"]
+    assert "combined R1+R2 pips:" in messages[0]["content"]
+    assert not any("Understood." in m["content"] for m in messages)
+
+    conv = messages[1:]
+    assert [m["role"] for m in conv] == ["user", "assistant", "user"]
+    assert "First question\n\nSecond consecutive question" == conv[0]["content"]
+    assert "First answer\n\nSecond consecutive answer" == conv[1]["content"]
+    assert "[Anchored to Turn 0] Final question?" == conv[2]["content"]
+
+
+def test_local_answer_routing_and_stream_fallback_reason(monkeypatch):
+    trace = MatchTrace.model_validate_json((FIXTURES_DIR / "sample_4p_match.json").read_text())
+    report = analyze_match(trace)
+
+    monkeypatch.setenv("LLM_PROVIDER", "none")
+    offline = CoachService()
+    q = (
+        "I don't understand the engine's recommendation of the 9/6/12 pointing up. "
+        "Doesn't that block our settle spacing and we don't produce sheep?"
+    )
+
+    async def collect_offline():
+        return [ev async for ev in offline.stream_answer_question(report, 0, q)]
+
+    off_events = asyncio.run(collect_offline())
+    ans = off_events[-1]["answer"]
+    assert "Opening draft breakdown:" in ans
+    assert "robber" not in ans.lower()
+    assert off_events[-1]["fallback_reason"] is None
+
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("LLM_MODEL", "gemma4:26b")
+    broken = CoachService()
+
+    async def failing_stream(messages, max_tokens=4096, temperature=0.35):
+        raise RuntimeError("connection refused")
+        yield {}  # pragma: no cover
+
+    monkeypatch.setattr(broken, "_stream_llm_events", failing_stream)
+
+    async def collect_broken():
+        return [ev async for ev in broken.stream_answer_question(report, 0, q)]
+
+    broken_events = asyncio.run(collect_broken())
+    done = broken_events[-1]
+    assert done["type"] == "done"
+    assert done["mode"] == "local_engine"
+    assert "RuntimeError" in (done["fallback_reason"] or "")
+    assert "connection refused" in (done["fallback_reason"] or "")
+
+
+def test_best_road_edge_avoids_dead_end_and_prefers_open_port_expansion():
+    graph = BoardGraph(build_standard_board_spec())
+    # Pick a vertex that has one edge pointing toward a port-adjacent coastal dead-end candidate
+    # and another edge pointing toward an open expansion vertex.
+    target_vid = None
+    dead_edge = None
+    open_edge = None
+    for vid in sorted(graph.vertex_coords):
+        edges = graph.vertex_to_edges[vid]
+        if len(edges) < 3:
+            continue
+        neighbors = []
+        for eid in edges:
+            v1, v2 = graph.edge_to_vertices[eid]
+            other = v2 if v1 == vid else v1
+            neighbors.append((eid, other))
+        port_nbrs = [(eid, o) for eid, o in neighbors if o in graph.port_by_vertex]
+        non_port_nbrs = [(eid, o) for eid, o in neighbors if o not in graph.port_by_vertex]
+        if port_nbrs and non_port_nbrs:
+            target_vid, (dead_edge, dead_other) = vid, port_nbrs[0]
+            open_edge, _ = non_port_nbrs[0]
+            break
+
+    assert target_vid is not None and dead_edge is not None and open_edge is not None
+
+    state = GameState(graph)
+    state.vertex_owner[target_vid] = ("red", "s")
+    state.players["red"].settlements.add(target_vid)
+
+    # Block the dead_edge far vertex with an opponent settlement so it is a hard dead-end
+    # (even though dead_other itself sits on a coastal port, which old code wrongly gave +2.0).
+    v1, v2 = graph.edge_to_vertices[dead_edge]
+    dead_other = v2 if v1 == target_vid else v1
+    state.vertex_owner[dead_other] = ("blue", "s")
+    state.players["blue"].settlements.add(dead_other)
+
+    # Also test soft dead-end when dead_other is unoccupied: pick an unoccupied edge whose
+    # 1-hop and 2-hop spots are blocked by distance rule while another edge stays open.
+    chosen_after_opp = _best_road_edge(state, "red", target_vid)
+    assert chosen_after_opp != dead_edge
+
+    state2 = GameState(graph)
+    state2.vertex_owner[target_vid] = ("red", "s")
+    state2.players["red"].settlements.add(target_vid)
+    # Block every 1-hop neighbor of dead_other (except target_vid) with opponent settlements
+    for nxt in graph.vertex_to_vertices[dead_other]:
+        if nxt != target_vid:
+            state2.vertex_owner[nxt] = ("white", "s")
+            state2.players["white"].settlements.add(nxt)
+    chosen_corridor = _best_road_edge(state2, "red", target_vid)
+    assert chosen_corridor != dead_edge

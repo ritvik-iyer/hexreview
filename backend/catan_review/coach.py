@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
@@ -19,6 +20,8 @@ from .schema import (
     TableTalkReport,
     TurnSnapshot,
 )
+
+logger = logging.getLogger(__name__)
 
 _OLLAMA_MODEL_PREFERENCE = (
     "gemma4:26b",
@@ -67,6 +70,8 @@ _COACH_SYSTEM_PROMPT = (
     "and road expansion paths.\n"
     "- When comparing two spots (e.g. student's pick vs a 9-5-10 or engine top pick), contrast: total pips, "
     "exact resources gained vs lost, scarcity on THIS board, port synergy, and pairing with the other settlement.\n"
+    "- Explicitly evaluate setup road direction / settle spacing (whether the road leads to an open settlement or port vs "
+    "pointing into a blocked/cramped corridor) and call out any 0-pip missing resources in the combined Round 1 + Round 2 setup.\n"
     "- Be candid about simulator assumptions vs real human Catan: if the CRN engine downgraded a strong wheat/ore "
     "or specialist spot because its rollouts do NOT simulate human-to-human player trading (only maritime/port trades), "
     "explicitly explain that trade-off instead of pretending the engine is infallible.\n"
@@ -275,6 +280,7 @@ class CoachService:
         self.api_key: str = os.getenv("LLM_API_KEY", "").strip()
         self.model: str = os.getenv("LLM_MODEL", "").strip()
         self.base_url: str = os.getenv("LLM_BASE_URL", "").strip()
+        self.think_mode: str = os.getenv("LLM_THINK", "auto").strip().lower()
         self._ollama_cache_ts: float = 0.0
         self._ollama_cached_model: Optional[str] = None
 
@@ -290,11 +296,12 @@ class CoachService:
         if self.provider in ("none", "openai", "anthropic", "gemini"):
             return None
         now = time.monotonic()
-        if not force and self._ollama_cache_ts > 0 and (now - self._ollama_cache_ts) < 60.0:
+        ttl = 60.0 if self._ollama_cached_model else 5.0
+        if not force and self._ollama_cache_ts > 0 and (now - self._ollama_cache_ts) < ttl:
             return self._ollama_cached_model
         self._ollama_cache_ts = now
         try:
-            with httpx.Client(timeout=0.4) as client:
+            with httpx.Client(timeout=2.0) as client:
                 resp = client.get(f"{self._ollama_root()}/api/tags")
                 if resp.status_code != 200:
                     self._ollama_cached_model = None
@@ -313,6 +320,12 @@ class CoachService:
                 else:
                     self._ollama_cached_model = _pick_preferred_ollama_model(models)
                 return self._ollama_cached_model
+        except httpx.TimeoutException:
+            # Keep previously detected model while Ollama is busy loading weights into memory
+            if self._ollama_cached_model:
+                logger.warning("Ollama /api/tags timed out; keeping cached model %s", self._ollama_cached_model)
+                return self._ollama_cached_model
+            return None
         except Exception:
             self._ollama_cached_model = None
             return None
@@ -364,6 +377,10 @@ class CoachService:
         hex_map = {h.id: h for h in report.geometry.hexes}
         vert_map = {v.id: v for v in report.geometry.vertices}
         edge_map = {e.id: e for e in report.geometry.edges}
+        vert_adj: dict[int, list[int]] = {v.id: [] for v in report.geometry.vertices}
+        for e in report.geometry.edges:
+            vert_adj.setdefault(e.v1, []).append(e.v2)
+            vert_adj.setdefault(e.v2, []).append(e.v1)
 
         ports_by_vid: dict[int, list[str]] = {}
         for port in report.geometry.ports:
@@ -375,6 +392,16 @@ class CoachService:
             h.id: (f"H{h.id}: desert" if h.terrain == "desert" else f"H{h.id}: {h.number}-{h.terrain} ({h.pips}p)")
             for h in report.geometry.hexes
         }
+
+        def vertex_pips_map(vid: Optional[int]) -> dict[str, int]:
+            out: dict[str, int] = {r: 0 for r in RESOURCES}
+            if vid is None or vid not in vert_map:
+                return out
+            for hid in vert_map[vid].adjacent_hexes:
+                h = hex_map.get(hid)
+                if h and h.terrain in out and h.number is not None:
+                    out[h.terrain] += h.pips
+            return out
 
         def vertex_combo_and_desc(vid: Optional[int]) -> tuple[str, int, str]:
             if vid is None or vid not in vert_map:
@@ -396,16 +423,58 @@ class CoachService:
         def describe_vertex(vid: Optional[int]) -> str:
             return vertex_combo_and_desc(vid)[2]
 
-        def describe_road_edge(eid: Optional[int], from_vid: Optional[int] = None) -> str:
+        def describe_road_edge(
+            eid: Optional[int],
+            from_vid: Optional[int] = None,
+            occupied_vids: Optional[dict[int, str]] = None,
+        ) -> str:
             if eid is None or eid not in edge_map:
                 return f"E{eid}"
             e = edge_map[eid]
             other = e.v2 if from_vid == e.v1 else (e.v1 if from_vid == e.v2 else None)
-            if other is not None and other in ports_by_vid:
-                return f"E{eid} (toward {'/'.join(ports_by_vid[other])} port at V{other})"
-            if other is not None:
+            if other is None:
+                return f"E{eid} (V{e.v1}-V{e.v2})"
+            if occupied_vids is None:
+                if other in ports_by_vid:
+                    return f"E{eid} (toward {'/'.join(ports_by_vid[other])} port at V{other})"
                 return f"E{eid} (toward V{other})"
-            return f"E{eid} (V{e.v1}-V{e.v2})"
+
+            def is_open_vert(v: int) -> bool:
+                if v in occupied_vids:
+                    return False
+                return all(nbr not in occupied_vids for nbr in vert_adj.get(v, []))
+
+            open_1 = [nxt for nxt in vert_adj.get(other, []) if nxt != from_vid and is_open_vert(nxt)]
+            cramping = [
+                f"V{nbr} ({occupied_vids[nbr]})"
+                for nbr in vert_adj.get(other, [])
+                if nbr != from_vid and nbr in occupied_vids
+            ]
+            if open_1:
+                open_1.sort(key=lambda v: (1 if v in ports_by_vid else 0, vertex_combo_and_desc(v)[1]), reverse=True)
+                best_desc = describe_vertex(open_1[0])
+                cramp_note = f"; adjacent to {', '.join(cramping)}" if cramping else ""
+                extra_note = f" (+{len(open_1) - 1} more open)" if len(open_1) > 1 else ""
+                return f"E{eid} (toward V{other} -> 1 road from open {best_desc}{extra_note}{cramp_note})"
+
+            # Check 2-extra-road reachability before labeling hard dead-end
+            open_2: list[int] = []
+            seen_2: set[int] = set()
+            for nxt in vert_adj.get(other, []):
+                if nxt == from_vid or nxt in occupied_vids:
+                    continue
+                for nxt2 in vert_adj.get(nxt, []):
+                    if nxt2 != from_vid and nxt2 != other and nxt2 not in seen_2 and is_open_vert(nxt2):
+                        seen_2.add(nxt2)
+                        open_2.append(nxt2)
+            cramp_note = f", adjacent to occupied {', '.join(cramping)}" if cramping else ""
+            if open_2:
+                open_2.sort(key=lambda v: (1 if v in ports_by_vid else 0, vertex_combo_and_desc(v)[1]), reverse=True)
+                return (
+                    f"E{eid} (toward V{other} -> no open 1-road spot{cramp_note}; "
+                    f"2 roads from open {describe_vertex(open_2[0])})"
+                )
+            return f"E{eid} (toward V{other} -> BLOCKED spacing / dead-end: no open 1-road spots{cramp_note})"
 
         # 1. Board & Resource Scarcity Profile
         res_pips: dict[str, int] = {r: 0 for r in RESOURCES}
@@ -472,11 +541,14 @@ class CoachService:
         if report.placements:
             lines.append("")
             lines.append("=== OPENING DRAFT (All 8 Snake-Draft Picks) ===")
-            for pk in report.placements:
+            placed_before: dict[int, str] = {}
+            r1_pips_by_player: dict[str, dict[str, int]] = {}
+            for pk in sorted(report.placements, key=lambda x: x.pick_index):
                 you_tag = " [YOU]" if pk.is_pov else ""
                 p_name = name_map.get(pk.player, pk.player)
                 _, _, v_desc = vertex_combo_and_desc(pk.vertex_id)
-                r_desc = describe_road_edge(pk.road_edge_id, pk.vertex_id)
+                occ_for_pick = {**placed_before, pk.vertex_id: p_name}
+                r_desc = describe_road_edge(pk.road_edge_id, pk.vertex_id, occ_for_pick)
                 lines.append(
                     f"Pick #{pk.pick_index + 1} (T{pk.turn}, R{pk.round_num}) {p_name}{you_tag}: "
                     f"{v_desc}, Road {r_desc} | Grade {pk.grade} | CRN win prob {pk.win_prob*100:.1f}% ({pk.win_prob_delta*100:+.1f}% vs best)"
@@ -486,9 +558,25 @@ class CoachService:
                         c_nk, _, c_desc = vertex_combo_and_desc(cand.vertex_id)
                         c_tag = " [CHOSEN]" if cand.vertex_id == pk.vertex_id else ""
                         combo_hint = f"{c_nk} " if c_nk else ""
+                        occ_for_cand = {**placed_before, cand.vertex_id: p_name}
+                        c_road = describe_road_edge(cand.road_edge_id, cand.vertex_id, occ_for_cand)
+                        combined_note = ""
+                        if pk.round_num == 2 and pk.player in r1_pips_by_player:
+                            r1_map = r1_pips_by_player[pk.player]
+                            c_map = vertex_pips_map(cand.vertex_id)
+                            comb_parts = []
+                            for r in RESOURCES:
+                                val = r1_map.get(r, 0) + c_map.get(r, 0)
+                                tag = " [MISSING]" if val == 0 else ""
+                                comb_parts.append(f"{r}={val}{tag}")
+                            combined_note = f" | combined R1+R2 pips: {', '.join(comb_parts)}"
                         lines.append(
-                            f"   alt{c_tag}: {combo_hint}{c_desc} | {cand.win_prob*100:.1f}% ({cand.win_prob_delta*100:+.1f}% vs chosen) — {cand.reason}"
+                            f"   alt{c_tag}: {combo_hint}{c_desc}, Road {c_road} | "
+                            f"{cand.win_prob*100:.1f}% ({cand.win_prob_delta*100:+.1f}% vs chosen){combined_note} — {cand.reason}"
                         )
+                placed_before[pk.vertex_id] = p_name
+                if pk.round_num == 1:
+                    r1_pips_by_player[pk.player] = vertex_pips_map(pk.vertex_id)
 
         # 3. Current Turn Snapshot
         lines.append("")
@@ -606,30 +694,45 @@ class CoachService:
     ) -> tuple[Optional[TurnSnapshot], list[dict[str, str]]]:
         snap, ctx = self._build_turn_context(report, turn)
         messages: list[dict[str, str]] = [
-            {"role": "system", "content": _COACH_SYSTEM_PROMPT},
             {
-                "role": "user",
-                "content": f"Here is the verified simulator data for this match and Turn {turn}:\n\n{ctx}",
-            },
-            {
-                "role": "assistant",
-                "content": "Understood. I will answer strictly from this board geometry, placement data, resource scarcity, and simulator context.",
-            },
+                "role": "system",
+                "content": f"{_COACH_SYSTEM_PROMPT}\n\n=== VERIFIED MATCH & TURN {turn} DATA ===\n{ctx}",
+            }
         ]
+        conv: list[dict[str, str]] = []
         if history:
             for item in history[-10:]:
                 role = item.get("role")
                 text = str(item.get("text", "")).strip()
-                if role in ("user", "assistant") and text:
-                    messages.append({"role": role, "content": text})
-        messages.append({"role": "user", "content": f"[Anchored to Turn {turn}] {question}"})
+                if role not in ("user", "assistant") or not text:
+                    continue
+                if not conv and role == "assistant":
+                    continue
+                if conv and conv[-1]["role"] == role:
+                    conv[-1]["content"] += f"\n\n{text}"
+                else:
+                    conv.append({"role": role, "content": text})
+
+        user_prompt = f"[Anchored to Turn {turn}] {question}"
+        if conv and conv[-1]["role"] == "user":
+            conv[-1]["content"] += f"\n\n{user_prompt}"
+        else:
+            conv.append({"role": "user", "content": user_prompt})
+        messages.extend(conv)
         return snap, messages
+
+    def _initial_think_opt(self) -> Optional[bool]:
+        if self.think_mode in ("false", "0", "off", "no"):
+            return False
+        if self.think_mode in ("true", "1", "on", "yes"):
+            return True
+        return None
 
     async def _call_llm(
         self,
         system_prompt: str,
         user_prompt: str,
-        max_tokens: int = 2048,
+        max_tokens: int = 4096,
         temperature: float = 0.3,
         json_mode: bool = False,
         messages: Optional[list[dict[str, str]]] = None,
@@ -643,19 +746,57 @@ class CoachService:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
+        timeout = httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0)
 
         try:
-            async with httpx.AsyncClient(timeout=90.0) as client:
-                if prov in ("openai", "ollama"):
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                if prov == "ollama":
+                    url = f"{self._ollama_root()}/api/chat"
+                    think_opt = None if json_mode else self._initial_think_opt()
+                    for attempt in range(2):
+                        req_body: dict[str, Any] = {
+                            "model": model,
+                            "messages": chat_messages,
+                            "stream": False,
+                            "options": {
+                                "num_ctx": 16384,
+                                "num_predict": max_tokens,
+                                "temperature": temperature,
+                            },
+                        }
+                        if json_mode:
+                            # Do NOT pass think=False alongside format="json" (Ollama #15260 breaks JSON output on Gemma 4)
+                            req_body["format"] = "json"
+                        elif think_opt is not None:
+                            req_body["think"] = think_opt
+                        resp = await client.post(url, json=req_body)
+                        resp.raise_for_status()
+                        data = resp.json()
+                        if data.get("error"):
+                            raise RuntimeError(str(data["error"]))
+                        raw_content = str((data.get("message") or {}).get("content") or "")
+                        cleaned = _strip_thinking_tags(raw_content)
+                        if cleaned:
+                            return cleaned
+                        if attempt == 0 and not json_mode and think_opt is not False:
+                            logger.warning(
+                                "Ollama %s returned empty content; retrying once with think=False",
+                                model,
+                            )
+                            think_opt = False
+                            continue
+                        return None
+
+                if prov == "openai":
                     url = (
                         self.base_url.rstrip("/")
                         if self.base_url
-                        else ("http://localhost:11434/v1" if prov == "ollama" else "https://api.openai.com/v1")
+                        else "https://api.openai.com/v1"
                     ) + "/chat/completions"
                     headers = {"Content-Type": "application/json"}
                     if self.api_key:
                         headers["Authorization"] = f"Bearer {self.api_key}"
-                    req_body: dict[str, Any] = {
+                    req_body = {
                         "model": model,
                         "messages": chat_messages,
                         "temperature": temperature,
@@ -711,14 +852,15 @@ class CoachService:
                     data = resp.json()
                     cleaned = _strip_thinking_tags(data["candidates"][0]["content"]["parts"][0]["text"])
                     return cleaned or None
-        except Exception:
+        except Exception as exc:
+            logger.warning("LLM call failed (%s/%s): %s", prov, model, exc)
             return None
         return None
 
     async def _stream_llm_events(
         self,
         messages: list[dict[str, str]],
-        max_tokens: int = 2048,
+        max_tokens: int = 4096,
         temperature: float = 0.35,
     ) -> AsyncIterator[dict[str, Any]]:
         """Yield normalized {'type': 'status'|'delta', ...} events from the active LLM provider."""
@@ -729,13 +871,85 @@ class CoachService:
 
         stripper = _ThinkingTagStripper()
         thinking_notified = False
+        timeout = httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0)
 
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            if prov in ("openai", "ollama"):
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            if prov == "ollama":
+                url = f"{self._ollama_root()}/api/chat"
+
+                async def _stream_ollama_once(
+                    think_override: Optional[bool],
+                    num_predict: int,
+                ) -> AsyncIterator[dict[str, Any]]:
+                    nonlocal stripper, thinking_notified
+                    req_body: dict[str, Any] = {
+                        "model": model,
+                        "messages": messages,
+                        "stream": True,
+                        "options": {
+                            "num_ctx": 16384,
+                            "num_predict": num_predict,
+                            "temperature": temperature,
+                        },
+                    }
+                    if think_override is not None:
+                        req_body["think"] = think_override
+
+                    async with client.stream("POST", url, json=req_body) as resp:
+                        resp.raise_for_status()
+                        async for raw_line in resp.aiter_lines():
+                            line = raw_line.strip()
+                            if not line:
+                                continue
+                            try:
+                                chunk_obj = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            if chunk_obj.get("error"):
+                                raise RuntimeError(str(chunk_obj["error"]))
+                            msg = chunk_obj.get("message") or {}
+                            thinking = msg.get("thinking")
+                            if thinking and not thinking_notified:
+                                thinking_notified = True
+                                yield {"type": "status", "status": "thinking"}
+                            content = msg.get("content")
+                            if isinstance(content, str) and content:
+                                vis, is_thinking = stripper.feed(content)
+                                if is_thinking and not thinking_notified:
+                                    thinking_notified = True
+                                    yield {"type": "status", "status": "thinking"}
+                                if vis:
+                                    yield {"type": "delta", "delta": vis}
+                            if chunk_obj.get("done") is True:
+                                break
+
+                    tail_chunk = stripper.flush()
+                    if tail_chunk:
+                        yield {"type": "delta", "delta": tail_chunk}
+
+                think_opt = self._initial_think_opt()
+                emitted_visible = False
+                async for ev in _stream_ollama_once(think_opt, max_tokens):
+                    if ev["type"] == "delta" and ev.get("delta"):
+                        emitted_visible = True
+                    yield ev
+
+                if not emitted_visible and think_opt is not False:
+                    logger.warning(
+                        "Ollama %s produced empty content (thinking exhausted token budget); retrying with think=False",
+                        model,
+                    )
+                    yield {"type": "status", "status": "Retrying direct answer..."}
+                    stripper = _ThinkingTagStripper()
+                    async for ev in _stream_ollama_once(False, max(max_tokens, 2048)):
+                        yield ev
+                return
+
+            if prov == "openai":
                 url = (
                     self.base_url.rstrip("/")
                     if self.base_url
-                    else ("http://localhost:11434/v1" if prov == "ollama" else "https://api.openai.com/v1")
+                    else "https://api.openai.com/v1"
                 ) + "/chat/completions"
                 headers = {"Content-Type": "application/json"}
                 if self.api_key:
@@ -1064,13 +1278,19 @@ class CoachService:
         history: Optional[list[dict[str, str]]] = None,
     ) -> CoachResponse:
         snap, messages = self._build_chat_messages(report, turn, question, history)
-        llm_reply = await self._call_llm(_COACH_SYSTEM_PROMPT, question, messages=messages)
-        if llm_reply:
-            return CoachResponse(
-                turn=turn,
-                answer=llm_reply,
-                mode="llm",
-                suggested_questions=self.suggested_questions_for_turn(report, turn),
+        fallback_reason: Optional[str] = None
+        if self.mode == "llm":
+            llm_reply = await self._call_llm(_COACH_SYSTEM_PROMPT, question, messages=messages)
+            if llm_reply:
+                return CoachResponse(
+                    turn=turn,
+                    answer=llm_reply,
+                    mode="llm",
+                    suggested_questions=self.suggested_questions_for_turn(report, turn),
+                    fallback_reason=None,
+                )
+            fallback_reason = (
+                f"{self.active_provider}/{self.active_model} returned an empty response or errored"
             )
 
         answer = self._local_answer(report, snap, question)
@@ -1079,6 +1299,7 @@ class CoachService:
             answer=answer,
             mode="local_engine",
             suggested_questions=self.suggested_questions_for_turn(report, turn),
+            fallback_reason=fallback_reason,
         )
 
     async def stream_answer_question(
@@ -1091,6 +1312,7 @@ class CoachService:
         """Stream SSE events: status ('thinking'), visible text deltas, and final 'done' metadata."""
         snap, messages = self._build_chat_messages(report, turn, question, history)
         suggested = self.suggested_questions_for_turn(report, turn)
+        fallback_reason: Optional[str] = None
 
         if self.mode == "llm":
             collected: list[str] = []
@@ -1109,9 +1331,18 @@ class CoachService:
                         "mode": "llm",
                         "answer": full,
                         "suggested_questions": suggested,
+                        "fallback_reason": None,
                     }
                     return
-            except Exception:
+                fallback_reason = f"{self.active_provider}/{self.active_model} returned an empty response"
+                logger.warning("Coach LLM stream returned empty response (%s/%s)", self.active_provider, self.active_model)
+            except Exception as exc:
+                logger.warning(
+                    "Coach LLM stream failed (%s/%s): %s",
+                    self.active_provider,
+                    self.active_model,
+                    exc,
+                )
                 # If partial text was already streamed before disconnect/error, preserve it cleanly
                 partial = "".join(collected).strip()
                 if partial:
@@ -1121,8 +1352,12 @@ class CoachService:
                         "mode": "llm",
                         "answer": partial,
                         "suggested_questions": suggested,
+                        "fallback_reason": None,
                     }
                     return
+                fallback_reason = (
+                    f"{self.active_provider}/{self.active_model} error ({type(exc).__name__}: {str(exc)[:140]})"
+                )
 
         fallback = self._local_answer(report, snap, question)
         yield {"type": "delta", "delta": fallback}
@@ -1132,6 +1367,7 @@ class CoachService:
             "mode": "local_engine",
             "answer": fallback,
             "suggested_questions": suggested,
+            "fallback_reason": fallback_reason,
         }
 
     def _local_answer(self, report: ReviewReport, snap: Optional[TurnSnapshot], question: str) -> str:
@@ -1142,21 +1378,61 @@ class CoachService:
         if snap is None:
             return "No turn snapshot was found for this match."
 
-        if any(k in low for k in ("placement", "opening", "draft", "first settlement", "second settlement")):
-            pov_picks = [p for p in report.placements if p.is_pov]
-            if pov_picks:
+        hex_map = {h.id: h for h in report.geometry.hexes}
+        vert_map = {v.id: v for v in report.geometry.vertices}
+
+        def fmt_vertex(vid: int) -> str:
+            v = vert_map.get(vid)
+            if not v:
+                return f"V{vid}"
+            adj = [hex_map[hid] for hid in v.adjacent_hexes if hid in hex_map]
+            adj.sort(key=lambda h: (h.pips, h.number or 0), reverse=True)
+            combo = " / ".join(
+                f"{h.number}-{h.terrain}" if h.terrain != "desert" else "desert"
+                for h in adj
+            )
+            return f"{combo} (V{vid})" if combo else f"V{vid}"
+
+        is_trade_q = any(k in low for k in ("trade", "offer", "feed", "leader", "deal", "negotiate"))
+        is_robber_q = any(
+            k in low for k in ("robber", "rob ", "robbing", "robbed", "revenge", "steal", "knight", "blocked hex", "block the leader")
+        )
+        is_luck_q = any(k in low for k in ("luck", "dice", "roll", "rng", "seven", "7"))
+        is_placement_q = any(
+            k in low
+            for k in (
+                "placement",
+                "opening",
+                "draft",
+                "first settlement",
+                "second settlement",
+                "settle",
+                "setup",
+                "pointing",
+                "spacing",
+                "road direction",
+            )
+        )
+
+        if is_placement_q or (snap.phase == "setup" and not (is_trade_q or is_robber_q or is_luck_q)):
+            turn_picks = [p for p in report.placements if p.turn == snap.turn] if snap.phase == "setup" else []
+            target_picks = turn_picks or [p for p in report.placements if p.is_pov]
+            if target_picks:
                 parts = []
-                for pk in pov_picks:
+                for pk in target_picks:
                     alt = pk.top_alternatives[0] if pk.top_alternatives else None
                     alt_str = (
-                        f" (best was V{alt.vertex_id} at {alt.pips} pips, {abs(pk.win_prob_delta)*100:.1f}% higher CRN win prob)"
+                        f" (best was {fmt_vertex(alt.vertex_id)} at {alt.pips} pips, {abs(pk.win_prob_delta)*100:.1f}% higher CRN win prob)"
                         if alt and alt.vertex_id != pk.vertex_id
                         else " (top available spot)"
                     )
-                    parts.append(f"Round {pk.round_num} V{pk.vertex_id} graded {pk.grade}: {pk.pips} pips{alt_str}")
+                    parts.append(
+                        f"Pick #{pk.pick_index + 1} (Round {pk.round_num}, {name_map.get(pk.player, pk.player)}) "
+                        f"{fmt_vertex(pk.vertex_id)} graded {pk.grade}: {pk.pips} pips{alt_str}"
+                    )
                 return "Opening draft breakdown: " + " · ".join(parts) + "."
 
-        if any(k in low for k in ("trade", "offer", "feed", "leader", "deal", "negotiate")):
+        if is_trade_q:
             here = [t for t in report.social_analysis.trades if t.turn == snap.turn]
             if not here:
                 pov_trades = [t for t in report.social_analysis.trades if t.involves_pov and t.status == "executed"]
@@ -1177,7 +1453,7 @@ class CoachService:
             if missed:
                 return f"Missed trade opportunity on Turn {snap.turn}: {missed[0].explanation}"
 
-        if any(k in low for k in ("rob", "robber", "block", "revenge", "steal", "knight")):
+        if is_robber_q:
             robs = [r for r in report.social_analysis.robber_events if r.turn == snap.turn]
             if not robs:
                 pov_robs = [r for r in report.social_analysis.robber_events if r.actor == pov]
@@ -1189,7 +1465,7 @@ class CoachService:
                 extra = f" Nearby chat: {r.linked_chat_deal}." if r.linked_chat_deal else ""
                 return f"Turn {r.turn} robber evaluation: {r.explanation}{extra}"
 
-        if any(k in low for k in ("luck", "dice", "roll", "rng", "seven", "7")):
+        if is_luck_q:
             pov_luck = next((p for p in report.luck_stats.player_luck if p.color == pov), None)
             if pov_luck:
                 lead_luck = max(report.luck_stats.player_luck, key=lambda x: x.delta_cards)
