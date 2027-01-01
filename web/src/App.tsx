@@ -481,7 +481,7 @@ export default function App() {
               <p style={{ color: "var(--muted)", fontSize: 12.5, margin: "0 0 18px" }}>
                 {coachMode === "llm"
                   ? `Table-talk LLM analysis ready via ${llmProvider}${llmModel ? ` (${llmModel})` : ""}.`
-                  : "Optional: install Ollama locally on macOS (brew install ollama && ollama pull qwen2.5:7b) for LLM table-talk analysis."}
+                  : "Optional: install Ollama locally on macOS (brew install ollama && ollama pull gemma4:26b, or gemma4:12b on 16 GB) for LLM table-talk analysis."}
               </p>
               <button type="button" className="btn btn-primary" onClick={() => setShowImport(true)}>
                 Import Match JSON

@@ -20,9 +20,16 @@ from .schema import (
 )
 
 _OLLAMA_MODEL_PREFERENCE = (
+    "gemma4:26b",
+    "qwen3.8:27b",
+    "gemma4:31b",
+    "gemma4:12b",
+    "qwen3.5:9b",
+    "gemma4:e4b",
+    "gemma4",
+    "qwen3.5",
+    "qwen3",
     "qwen2.5:7b",
-    "qwen2.5:14b",
-    "qwen2.5",
     "llama3.1:8b",
     "llama3.1",
     "gemma3",
@@ -44,6 +51,16 @@ _ALLOWED_TACTICS = {
 
 _ALLOWED_EFFECTIVENESS = {"strong", "neutral", "backfired", "missed_opportunity"}
 
+_RE_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_RE_GEMMA_THOUGHT = re.compile(r"<\|channel>thought.*?<channel\|>", re.DOTALL | re.IGNORECASE)
+
+
+def _strip_thinking_tags(text: str) -> str:
+    """Remove internal reasoning blocks emitted by thinking models (Qwen3/Gemma4)."""
+    cleaned = _RE_THINK_BLOCK.sub("", text)
+    cleaned = _RE_GEMMA_THOUGHT.sub("", cleaned)
+    return cleaned.strip()
+
 
 def _pick_preferred_ollama_model(installed: list[str]) -> Optional[str]:
     if not installed:
@@ -56,7 +73,7 @@ def _pick_preferred_ollama_model(installed: list[str]) -> Optional[str]:
 
 
 def _extract_json_object(text: str) -> Optional[dict]:
-    cleaned = text.strip()
+    cleaned = _strip_thinking_tags(text)
     fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL | re.IGNORECASE)
     if fence:
         cleaned = fence.group(1)
@@ -145,7 +162,7 @@ class CoachService:
             return None
         if prov == "ollama":
             detected = self._detect_local_ollama()
-            return self.model or detected or "qwen2.5:7b"
+            return self.model or detected or "gemma4:26b"
         if prov == "openai":
             return self.model or "gpt-4o-mini"
         if prov == "anthropic":
@@ -218,15 +235,16 @@ class CoachService:
         self,
         system_prompt: str,
         user_prompt: str,
-        max_tokens: int = 450,
+        max_tokens: int = 2048,
         temperature: float = 0.3,
+        json_mode: bool = False,
     ) -> Optional[str]:
         prov = self.active_provider
         model = self.active_model
         if prov == "none" or not model:
             return None
         try:
-            async with httpx.AsyncClient(timeout=45.0) as client:
+            async with httpx.AsyncClient(timeout=90.0) as client:
                 if prov in ("openai", "ollama"):
                     url = (
                         self.base_url.rstrip("/")
@@ -236,22 +254,22 @@ class CoachService:
                     headers = {"Content-Type": "application/json"}
                     if self.api_key:
                         headers["Authorization"] = f"Bearer {self.api_key}"
-                    resp = await client.post(
-                        url,
-                        headers=headers,
-                        json={
-                            "model": model,
-                            "messages": [
-                                {"role": "system", "content": system_prompt},
-                                {"role": "user", "content": user_prompt},
-                            ],
-                            "temperature": temperature,
-                            "max_tokens": max_tokens,
-                        },
-                    )
+                    req_body: dict = {
+                        "model": model,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "temperature": temperature,
+                        "max_tokens": max_tokens,
+                    }
+                    if json_mode:
+                        req_body["response_format"] = {"type": "json_object"}
+                    resp = await client.post(url, headers=headers, json=req_body)
                     resp.raise_for_status()
                     data = resp.json()
-                    return data["choices"][0]["message"]["content"].strip()
+                    cleaned = _strip_thinking_tags(data["choices"][0]["message"]["content"])
+                    return cleaned or None
 
                 if prov == "anthropic":
                     url = (self.base_url.rstrip("/") if self.base_url else "https://api.anthropic.com") + "/v1/messages"
@@ -271,7 +289,8 @@ class CoachService:
                     )
                     resp.raise_for_status()
                     data = resp.json()
-                    return data["content"][0]["text"].strip()
+                    cleaned = _strip_thinking_tags(data["content"][0]["text"])
+                    return cleaned or None
 
                 if prov == "gemini":
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.api_key}"
@@ -283,7 +302,8 @@ class CoachService:
                     )
                     resp.raise_for_status()
                     data = resp.json()
-                    return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                    cleaned = _strip_thinking_tags(data["candidates"][0]["content"]["parts"][0]["text"])
+                    return cleaned or None
         except Exception:
             return None
         return None
@@ -380,8 +400,8 @@ class CoachService:
                 model_used=None,
                 overall_assessment=(
                     "No LLM connected yet. Install Ollama on macOS "
-                    "(brew install ollama && ollama pull qwen2.5:7b) to analyze table talk, "
-                    "threat redirection, bluffing, and coalition dynamics against live board state."
+                    "(brew install ollama && ollama pull gemma4:26b, or gemma4:12b on 16 GB) "
+                    "to analyze table talk, threat redirection, bluffing, and coalition dynamics against live board state."
                 ),
                 entries=factual_entries,
             )
@@ -414,7 +434,7 @@ class CoachService:
             indent=2,
         )
 
-        raw = await self._call_llm(system_prompt, user_prompt, max_tokens=1400, temperature=0.2)
+        raw = await self._call_llm(system_prompt, user_prompt, max_tokens=4096, temperature=0.2, json_mode=True)
         parsed = _extract_json_object(raw) if raw else None
         if not parsed:
             return TableTalkReport(
@@ -422,7 +442,7 @@ class CoachService:
                 model_used=f"{self.active_provider}/{self.active_model}",
                 overall_assessment=(
                     f"Connected to {self.active_provider}/{self.active_model}, but the model did not return "
-                    "valid structured JSON for table talk. Try clicking Re-analyze or switching to qwen2.5:7b."
+                    "valid structured JSON for table talk. Try clicking Re-analyze or pulling gemma4:26b."
                 ),
                 entries=factual_entries,
             )

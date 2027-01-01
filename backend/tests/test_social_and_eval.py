@@ -154,7 +154,13 @@ def test_llm_table_talk_board_context_analysis(monkeypatch):
     monkeypatch.setenv("LLM_MODEL", "qwen2.5:7b")
     mock_coach = CoachService()
 
-    async def fake_call_llm(system_prompt: str, user_prompt: str, max_tokens: int = 450, temperature: float = 0.3):
+    async def fake_call_llm(
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int = 2048,
+        temperature: float = 0.3,
+        json_mode: bool = False,
+    ):
         return json.dumps({
             "overall_assessment": "Maya steered the table effectively while Alex leaked tempo via chat.",
             "entries": [
@@ -176,3 +182,23 @@ def test_llm_table_talk_board_context_analysis(monkeypatch):
     assert tt_on.entries[0].tactic == "robber_diplomacy"
     assert tt_on.entries[0].effectiveness == "strong"
     assert len(enriched.social_analysis.table_dynamics.chat_deals_detected) >= 1
+
+
+def test_thinking_tags_and_ollama_model_preference():
+    from catan_review.coach import (
+        _extract_json_object,
+        _pick_preferred_ollama_model,
+        _strip_thinking_tags,
+    )
+
+    qwen_out = '<think>Analyzing turn 12 leader...</think>\n```json\n{"overall_assessment": "ok", "entries": []}\n```'
+    assert _strip_thinking_tags(qwen_out).startswith("```json")
+    assert _extract_json_object(qwen_out) == {"overall_assessment": "ok", "entries": []}
+
+    gemma_out = '<|channel>thought\nCheck who leads in VP.<channel|>{"overall_assessment": "strong", "entries": []}'
+    assert _strip_thinking_tags(gemma_out) == '{"overall_assessment": "strong", "entries": []}'
+    assert _extract_json_object(gemma_out) == {"overall_assessment": "strong", "entries": []}
+
+    assert _pick_preferred_ollama_model(["qwen2.5:7b", "gemma4:12b", "gemma4:26b"]) == "gemma4:26b"
+    assert _pick_preferred_ollama_model(["qwen2.5:7b", "qwen3.8:27b"]) == "qwen3.8:27b"
+    assert _pick_preferred_ollama_model(["llama3.1:8b", "qwen3.5:9b"]) == "qwen3.5:9b"
